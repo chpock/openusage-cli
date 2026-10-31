@@ -1,3 +1,5 @@
+use notify::event::{ModifyKind, RenameMode};
+use notify::{Event, EventKind, RecursiveMode, Watcher};
 use openusage_cli::config::{DAEMON_ENDPOINT_FILE_NAME, RUNTIME_DIR_NAME};
 use serde_json::Value;
 use std::fs;
@@ -256,6 +258,75 @@ fn wait_for_endpoint_file_without_process_check(endpoint_path: &Path) {
         "timed out waiting for daemon-endpoint at {}",
         endpoint_path.display()
     );
+}
+
+fn wait_for_endpoint_publication(
+    endpoint_path: &Path,
+    events: &std::sync::mpsc::Receiver<notify::Result<Event>>,
+) {
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    loop {
+        let event = events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|err| {
+                panic!(
+                    "waiting for new endpoint publication at {}: {err}",
+                    endpoint_path.display()
+                )
+            })
+            .expect("watch endpoint publication");
+        // Paired rename events list the destination last.
+        if event.paths.last().is_some_and(|path| path == endpoint_path)
+            && matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Name(
+                        RenameMode::Any | RenameMode::To | RenameMode::Both
+                    ))
+            )
+        {
+            return;
+        }
+    }
+}
+
+#[test]
+fn endpoint_publication_wait_ignores_stale_events_and_accepts_same_url_republication() {
+    use notify::event::{AccessKind, CreateKind, RemoveKind};
+    use std::sync::mpsc::{self, TryRecvError};
+
+    let temp = tempfile::tempdir().expect("publication fixture");
+    let endpoint = temp.path().join(DAEMON_ENDPOINT_FILE_NAME);
+    let pending = temp.path().join("pending-endpoint");
+    let url = "http://127.0.0.1:12345\n";
+    fs::write(&endpoint, url).expect("write original endpoint");
+    fs::write(&pending, url).expect("write replacement with the same URL");
+    fs::rename(&pending, &endpoint).expect("publish replacement endpoint");
+
+    let (tx, rx) = mpsc::channel();
+    for event in [
+        Event::new(EventKind::Create(CreateKind::File)).add_path(pending.clone()),
+        Event::new(EventKind::Access(AccessKind::Read)).add_path(endpoint.clone()),
+        Event::new(EventKind::Remove(RemoveKind::File)).add_path(endpoint.clone()),
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+            .add_path(endpoint.clone()),
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(endpoint.clone())
+            .add_path(pending.clone()),
+        Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+            .add_path(pending)
+            .add_path(endpoint.clone()),
+    ] {
+        tx.send(Ok(event)).expect("queue publication event");
+    }
+    drop(tx);
+
+    wait_for_endpoint_publication(&endpoint, &rx);
+    assert!(
+        matches!(rx.try_recv(), Err(TryRecvError::Disconnected)),
+        "must consume the destination publication, not return for an existing file or stale event"
+    );
+    assert_eq!(read_endpoint_url(&endpoint), url.trim());
 }
 
 fn wait_for_health_ok_without_process_check(endpoint_url: &str) {
@@ -1107,6 +1178,19 @@ fn daemon_replace_policy_requests_restart_for_systemd_managed_instance() {
     let endpoint_url = read_endpoint_url(&endpoint_path);
     wait_for_health_ok(&endpoint_url, old_daemon.child_mut());
 
+    // Subscribe after initial publication, before the restart can replace this file.
+    let (publication_tx, publication_rx) = std::sync::mpsc::channel();
+    let mut publication_watcher = notify::recommended_watcher(move |event| {
+        let _ = publication_tx.send(event);
+    })
+    .expect("create endpoint publication watcher");
+    publication_watcher
+        .watch(
+            endpoint_path.parent().expect("endpoint directory"),
+            RecursiveMode::NonRecursive,
+        )
+        .expect("watch endpoint directory");
+
     let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_openusage-cli"));
     let plugins_dir = workspace_root.join("vendor/crossusage/plugins");
     let output = Command::new(daemon_bin)
@@ -1137,7 +1221,7 @@ fn daemon_replace_policy_requests_restart_for_systemd_managed_instance() {
         stdout
     );
 
-    wait_for_endpoint_file_without_process_check(&endpoint_path);
+    wait_for_endpoint_publication(&endpoint_path, &publication_rx);
     let restarted_endpoint_url = read_endpoint_url(&endpoint_path);
     wait_for_health_ok(&restarted_endpoint_url, old_daemon.child_mut());
     shutdown_daemon_via_http(&restarted_endpoint_url);
