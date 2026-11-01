@@ -14,7 +14,30 @@ That one thing is reliable data collection from AI providers, so other tools can
 
 - One local source of truth for usage/quota data across multiple AI providers
 - Reuse of the CrossUsage plugin ecosystem instead of custom per-provider integrations
+- Reuse of existing OpenCode and Pi logins for supported providers
+- Multiple accounts per provider, with credential sources identified in CLI and API results
 - A headless data source for other tools: dashboards, notifications, alerts, scripts, and machine-to-machine integrations via local REST API
+
+## Reuse your existing logins
+
+`openusage-cli` can use supported credentials already stored by OpenCode or Pi
+without a separate login here. It queries the providers directly for usage and
+quota data; it does not import those applications' settings.
+
+| Credential source | Supported usage providers |
+| --- | --- |
+| OpenCode | Claude, Codex, GitHub Copilot, OpenRouter |
+| Pi | Claude, Codex, GitHub Copilot, OpenRouter |
+| [Claustrum (optional)](docs/claustrum.md) | Claude, Codex, OpenRouter |
+
+OpenCode and Pi credentials are discovered automatically alongside each plugin's
+native authentication. Accounts from different sources appear separately, so you
+can track multiple accounts for the same provider in one query.
+
+Use `enabled_auth_sources` in `config.yaml` or `--enabled-auth-sources` to select
+sources globally or per provider. See [authentication-source configuration](docs/configuration.md#authentication-sources)
+for defaults and selection examples, and [credential formats and limitations](docs/plugin-overrides.md#pi-credentials)
+for Pi's supported login types.
 
 ## Operating modes
 
@@ -78,6 +101,7 @@ curl http://127.0.0.1:6738/v1/usage
 - `query` (default): one-shot JSON query (`usage`, `plugins` or `config`)
 - `run-daemon`: start daemon mode and expose HTTP API
 - `show-default-config`: print default `config.yaml` template
+- `claustrum-enroll`: set up optional [Claustrum access](docs/claustrum.md)
 - `install-systemd-unit`: install user systemd unit
 - `version`, `help`
 
@@ -99,6 +123,7 @@ curl http://127.0.0.1:6738/v1/usage
 - JSON output format and examples: [docs/json-output.md](docs/json-output.md)
 - Query/daemon behavior and systemd operation: [docs/daemon-modes.md](docs/daemon-modes.md)
 - Configuration and daemon discovery: [docs/configuration.md](docs/configuration.md)
+- Authentication sources and account selection: [docs/configuration.md#authentication-sources](docs/configuration.md#authentication-sources)
 - Plugin overrides and AST patching: [docs/plugin-overrides.md](docs/plugin-overrides.md)
 - Upstream plugin defects and workaround retirement: [docs/upstream-plugin-workarounds.md](docs/upstream-plugin-workarounds.md)
 - Development, testing, packaging, releases: [docs/development.md](docs/development.md)
