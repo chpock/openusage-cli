@@ -167,7 +167,7 @@ fn auth_sources_missing_default_uses_builtin_sources() {
     assert_account_calls(&accounts[2], "local", "native", &["remote", "local"]);
     assert_eq!(
         query_json(&paths, "config", &[])["enabledAuthSources"],
-        json!({ "default": ["native", "opencode", "pi"], "alpha": ["opencode"] })
+        json!({ "default": ["native", "opencode", "pi", "claustrum"], "alpha": ["opencode"] })
     );
 }
 
@@ -546,7 +546,7 @@ fn auth_sources_preserves_discovery_errors_and_full_result_validation() {
 fn auth_sources_pi_defaults_and_explicit_lists_are_independent() {
     assert_eq!(
         serde_json::to_value(config::EnabledAuthSources::default()).unwrap(),
-        json!({"default": ["native", "opencode", "pi"]})
+        json!({"default": ["native", "opencode", "pi", "claustrum"]})
     );
     let sources: config::EnabledAuthSources =
         serde_yaml::from_str("default: [native, opencode]\nalpha: [pi]\n").unwrap();

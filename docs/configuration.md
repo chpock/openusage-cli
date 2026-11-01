@@ -36,7 +36,7 @@ used for account probes. Its keys are `default` and exact plugin IDs:
 
 ```yaml
 enabled_auth_sources:
-  default: [native, opencode, pi]
+  default: [native, opencode, pi, claustrum]
   codex: [opencode]
   copilot: [native]
 ```
@@ -51,14 +51,17 @@ enabled_auth_sources:
   `~/.pi/agent/auth.json`. Their public `account.origin` is `pi` and name is `Pi`.
   Codex uses only `openai-codex`, not Pi's newer `openai` OAuth family. See
   [Pi credential formats and locking](plugin-overrides.md#pi-credentials).
+- `claustrum`: separate Claude OAuth, Codex/ChatGPT OAuth and OpenRouter API-key
+  accounts obtained through Claustrum's authorized consumer API. No accounts are
+  added until this application is enrolled. See [Claustrum setup](claustrum.md).
 
 When an original plugin omits `origin`, even its OpenCode file reads count as
 `native`. The core uses the declared source, not a directory blacklist.
 
 A plugin entry completely replaces `default`. Plugins without an entry use
 `default`; an omitted section or omitted `default` uses the built-in
-`[native, opencode, pi]`. An explicitly configured list such as
-`[native, opencode]` is unchanged and excludes Pi. An empty list disables all account probes for that
+`[native, opencode, pi, claustrum]`. An explicitly configured list such as
+`[native, opencode]` is unchanged and excludes Pi and Claustrum. An empty list disables all account probes for that
 plugin without disabling the plugin itself. List order does not define
 priority, and repeated values do not cause repeated probes.
 

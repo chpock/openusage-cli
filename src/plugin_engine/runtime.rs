@@ -190,6 +190,25 @@ pub fn run_probe_in_sandbox(
     plugin_overrides_dir: Option<&Path>,
     sandbox_root: &Path,
 ) -> ProbeResult {
+    run_probe_in_sandbox_with_auth_sources(
+        plugin,
+        app_data_dir,
+        app_version,
+        plugin_overrides_dir,
+        sandbox_root,
+        DEFAULT_AUTH_SOURCES,
+    )
+}
+
+/// Execute the normal source-selection lifecycle with filesystem access confined to a test root.
+pub fn run_probe_in_sandbox_with_auth_sources(
+    plugin: &LoadedPlugin,
+    app_data_dir: &Path,
+    app_version: &str,
+    plugin_overrides_dir: Option<&Path>,
+    sandbox_root: &Path,
+    auth_sources: &[AuthSource],
+) -> ProbeResult {
     let subs = Arc::new(std::sync::Mutex::new(Vec::new()));
     let fallback_subs = Arc::clone(&subs);
     let fallback = ProbeResult {
@@ -268,7 +287,7 @@ pub fn run_probe_in_sandbox(
             plugin,
             override_source,
             &subs,
-            DEFAULT_AUTH_SOURCES,
+            auth_sources,
             None,
             None,
         )

@@ -2370,8 +2370,15 @@ fn codex_override_run_probe_lifecycle() {
     .iter()
     .map(|p| paths.root.join(p))
     .collect();
-    assert_eq!(result.subscriptions.len(), 5);
     for path in expected {
+        assert_eq!(
+            result
+                .subscriptions
+                .iter()
+                .filter(|sub| sub.path == path)
+                .count(),
+            1
+        );
         let sub = result
             .subscriptions
             .iter()
@@ -2480,8 +2487,8 @@ async fn codex_override_daemon_disabled_sources_preserve_candidate_subscriptions
     .iter()
     .map(|p| paths.root.join(p))
     .collect();
-    assert_eq!(files.len(), expected.len());
     for path in expected {
+        assert_eq!(files.iter().filter(|sub| sub.path == path).count(), 1);
         let sub = files
             .iter()
             .find(|sub| sub.path == path)

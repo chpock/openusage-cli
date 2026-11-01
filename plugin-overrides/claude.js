@@ -3,6 +3,8 @@ globalThis.__openusage_ast_patch = {
     { target: "loadCredentials", with: "patchLoadCredentials", mode: "wrap" },
     { target: "saveCredentials", with: "patchSaveCredentials", mode: "wrap" },
     { target: "refreshToken", with: "patchRefreshToken", mode: "wrap" },
+    { target: "needsRefresh", with: "patchNeedsRefresh", mode: "wrap" },
+    { target: "fetchUsage", with: "patchFetchUsage", mode: "wrap" },
     { target: "queryTokenUsage", with: "patchQueryTokenUsage", mode: "wrap" },
   ],
 };
@@ -85,17 +87,48 @@ var patchLoadCredentials = (function () {
       routes[source.id] = route;
       accounts.push({ id: source.id, origin: source.origin, name: source.name });
     }
+    if (ctx.host.claustrum) {
+      try {
+        var entries = JSON.parse(ctx.host.claustrum.discoverAccounts());
+        for (var j = 0; j < entries.length; j++) {
+          var entry = entries[j];
+          var id = "claustrum:" + entry.credentialId;
+          routes[id] = { source: { origin: "claustrum" }, credentialId: entry.credentialId };
+          accounts.push({ id: id, origin: "claustrum", name: entry.name });
+        }
+      } catch (error) {
+        routes["claustrum-error"] = { error: String(error) };
+        accounts.push({ id: "claustrum-error", origin: "claustrum", name: "Claustrum" });
+      }
+    }
     return accounts;
   };
+
+  function readVaultCredential(ctx, route) {
+    var credential;
+    try {
+      credential = JSON.parse(ctx.host.claustrum.getCredential(route.credentialId));
+    } catch (error) {
+      throw String(error);
+    }
+    route.version = credential.recordVersion;
+    route.credentials = {
+      oauth: { accessToken: credential.accessToken, refreshToken: "", expiresAt: credential.expiresAt, scopes: ["user:profile"] },
+      source: "claustrum",
+      fullData: {},
+    };
+    return route.credentials;
+  }
 
   globalThis.patchLoadCredentials = function (original, ctx) {
     if (ctx.account.id === "default") return original(ctx);
     var route = routes[ctx.account.id];
     if (route.error) throw route.error;
-    return route.credentials;
+    return route.source.origin === "claustrum" ? readVaultCredential(ctx, route) : route.credentials;
   };
 
   globalThis.patchSaveCredentials = function (original, ctx, source, serviceName, fullData) {
+    if (source === "claustrum") throw "Claustrum owns credential persistence.";
     if (source !== "opencode" && source !== "pi") return original(ctx, source, serviceName, fullData);
     var route = routes[ctx.account.id];
     var selected = route.source;
@@ -124,6 +157,16 @@ var patchLoadCredentials = (function () {
 
   globalThis.patchRefreshToken = function (original, ctx, credentials) {
     var route = routes[ctx.account.id];
+    if (route && route.source && route.source.origin === "claustrum") {
+      var previousVersion = route.version;
+      var current = readVaultCredential(ctx, route);
+      if (route.version <= previousVersion) {
+        throw "Claustrum returned no newer credential after authentication failure; retry on the next refresh.";
+      }
+      Object.assign(credentials.oauth, current.oauth);
+      route.credentials = credentials;
+      return credentials.oauth.accessToken;
+    }
     if (!route || route.source.origin !== "pi") return original(ctx, credentials);
     return ctx.host.fs.withAuthFileLock(route.source.path, function () {
       var doc = readDocument(ctx, route.source, true);
@@ -152,6 +195,25 @@ var patchLoadCredentials = (function () {
     });
   };
 
+  globalThis.patchNeedsRefresh = function (original, ctx, oauth, nowMs) {
+    var route = routes[ctx.account.id];
+    return route && route.source && route.source.origin === "claustrum" ? false : original(ctx, oauth, nowMs);
+  };
+
+  globalThis.patchFetchUsage = function (original, ctx, token) {
+    var response = original(ctx, token);
+    var route = routes[ctx.account.id];
+    if (route && route.source && route.source.origin === "claustrum" &&
+        response.status === 401) {
+      try {
+        ctx.host.claustrum.reportAuthFailure(route.credentialId, route.version, response.status);
+      } catch (_) {
+        ctx.host.log.warn("Failed to report provider authentication failure to Claustrum.");
+      }
+    }
+    return response;
+  };
+
   globalThis.patchQueryTokenUsage = function (original, ctx, homePath) {
     // Native Claude Code logs cannot be attributed to another credential source.
     if (ctx.account.id !== "default") return { status: "no_runner", data: null };
@@ -166,4 +228,6 @@ var patchLoadCredentials = (function () {
 
 var patchSaveCredentials = (function () { return globalThis.patchSaveCredentials; })();
 var patchRefreshToken = (function () { return globalThis.patchRefreshToken; })();
+var patchNeedsRefresh = (function () { return globalThis.patchNeedsRefresh; })();
+var patchFetchUsage = (function () { return globalThis.patchFetchUsage; })();
 var patchQueryTokenUsage = (function () { return globalThis.patchQueryTokenUsage; })();

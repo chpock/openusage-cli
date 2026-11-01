@@ -76,6 +76,7 @@ fields:
   - `"native"` — credentials supplied by the original plugin.
   - `"opencode"` — OpenCode auth file credentials (Codex, Copilot, Claude and OpenRouter overrides).
   - `"pi"` — Pi auth file credentials (the same four overrides).
+  - `"claustrum"` — authorized vault accounts for Claude, Codex and OpenRouter.
   - Future releases may introduce additional identifiers.
 - `name` (optional string) — display label propagated to output
   `account.name`.
@@ -279,6 +280,25 @@ or arbitrary writers. Manual lock removal, process suspension, path aliases and
 incompatible lease settings retain protocol limitations; filesystem write failure
 can still leave a partial document. OpenCode refresh remains unlocked as described
 above. File monitoring retains its [symbolic-link limitation](provider-file-monitoring.md#symbolic-link-limitation).
+
+### Claustrum credentials
+
+Claude, Codex and OpenRouter add accounts from Claustrum's authorized scoped
+inventory. `host.claustrum.discoverAccounts()` returns a JSON array containing
+`credentialId`, `name` and optional `accountId`; it declares the private enrollment
+file and connection-file dependencies through `host.fs.subscribeFile`.
+`getCredential(credentialId)` returns JSON containing `accessToken`,
+`recordVersion` and optional `expiresAt` (epoch milliseconds) and `accountId`.
+Reads and failure reports are restricted to IDs discovered for that provider in
+the same runtime context. Provider tokens are not fetched during discovery.
+
+Each route uses `origin: "claustrum"` and a credential-derived ID. Claustrum owns
+OAuth renewal and persistence; the overrides bypass native refresh/write-back
+and native local-log metrics for these accounts. Genuine HTTP 401 responses are
+reported through `reportAuthFailure(credentialId, recordVersion, status)` with the
+served version. An ambiguous HTTP 403 is not automatically a credential-death
+report. Read/discovery errors are scoped to Claustrum, not a signal to try another
+source. See [setup and operational limits](claustrum.md).
 
 ## Example wrapper
 

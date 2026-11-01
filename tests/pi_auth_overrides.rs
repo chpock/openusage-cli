@@ -522,14 +522,7 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
                         panic!("replace after discovery");
                     };
                     assert_eq!(replaced, provider_id);
-                    assert_eq!(
-                        files.len(),
-                        if ["codex", "copilot"].contains(&provider_id.as_str()) {
-                            5
-                        } else {
-                            2
-                        }
-                    );
+                    assert_eq!(files.iter().filter(|file| file.path == path).count(), 1);
                     let pi = files
                         .iter()
                         .find(|file| file.path == path)

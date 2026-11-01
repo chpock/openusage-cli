@@ -2087,6 +2087,7 @@ dependencies = [
  "directories",
  "dirs",
  "env_logger",
+ "getrandom 0.4.2",
  "globset",
  "indoc",
  "libc",
@@ -2105,6 +2106,8 @@ dependencies = [
  "serde_yaml",
  "sha1",
  "sha2",
+ "subc-protocol",
+ "subc-transport",
  "swc_core",
  "tempfile",
  "time",
@@ -3031,6 +3034,45 @@ name = "strsim"
 version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
+
+[[package]]
+name = "subc-os"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "54ec6e1e76111fd7ecdeae8701a8cb5cae83b704b0c92e6e8f44164cb50fd07c"
+dependencies = [
+ "libc",
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "subc-protocol"
+version = "0.34.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3583246114ab2ab1000d9297bd990ac42a35a1f47121353e7ff9df713cfc3631"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "subc-transport"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d59a2fa34b2a118ed6364e384587405ce5edb6bac65643198764f230cf878f"
+dependencies = [
+ "getrandom 0.2.17",
+ "hmac",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subc-os",
+ "subc-protocol",
+ "subtle",
+ "tokio",
+]
 
 [[package]]
 name = "subtle"

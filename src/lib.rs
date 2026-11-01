@@ -1,3 +1,4 @@
+pub mod claustrum;
 pub mod config;
 pub mod daemon;
 pub mod discovery;

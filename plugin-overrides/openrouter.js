@@ -1,6 +1,7 @@
 globalThis.__openusage_ast_patch = {
   functions: [
     { target: "loadApiKey", with: "patchLoadApiKey", mode: "wrap" },
+    { target: "requestJson", with: "patchRequestJson", mode: "wrap" },
     { target: "creditsLines", with: "patchCreditsLines", mode: "wrap" },
     { target: "appendSpend", with: "patchAppendSpend", mode: "wrap" },
   ],
@@ -121,6 +122,20 @@ var patchLoadApiKey = (function () {
       routes[source.id] = route;
       accounts.push({ id: source.id, origin: source.origin, name: source.name });
     }
+    if (ctx.host.claustrum) {
+      try {
+        var entries = JSON.parse(ctx.host.claustrum.discoverAccounts());
+        for (var j = 0; j < entries.length; j++) {
+          var entry = entries[j];
+          var id = "claustrum:" + entry.credentialId;
+          routes[id] = { credentialId: entry.credentialId };
+          accounts.push({ id: id, origin: "claustrum", name: entry.name });
+        }
+      } catch (error) {
+        routes["claustrum-error"] = { error: String(error) };
+        accounts.push({ id: "claustrum-error", origin: "claustrum", name: "Claustrum" });
+      }
+    }
     return accounts;
   };
 
@@ -128,7 +143,29 @@ var patchLoadApiKey = (function () {
     if (ctx.account.id === "default") return original(ctx);
     var route = routes[ctx.account.id];
     if (route.error) throw route.error;
+    if (route.credentialId) {
+      try {
+        var credential = JSON.parse(ctx.host.claustrum.getCredential(route.credentialId));
+        route.version = credential.recordVersion;
+        return credential.accessToken;
+      } catch (error) {
+        throw String(error);
+      }
+    }
     return route.key;
+  };
+
+  globalThis.patchRequestJson = function (original, ctx, url, apiKey) {
+    var response = original(ctx, url, apiKey);
+    var route = routes[ctx.account.id];
+    if (route && route.credentialId && response.status === 401) {
+      try {
+        ctx.host.claustrum.reportAuthFailure(route.credentialId, route.version, response.status);
+      } catch (_) {
+        ctx.host.log.warn("Failed to report provider authentication failure to Claustrum.");
+      }
+    }
+    return response;
   };
 
   for (var i = 0; i < sources.length; i++) {
@@ -136,3 +173,5 @@ var patchLoadApiKey = (function () {
   }
   return globalThis.patchLoadApiKey;
 })();
+
+var patchRequestJson = (function () { return globalThis.patchRequestJson; })();

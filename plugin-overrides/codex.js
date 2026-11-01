@@ -1,5 +1,5 @@
 // ── Codex override: account discovery + source routing ────────────
-// This override adds OpenCode and Pi accounts to the Codex plugin.
+// This override adds OpenCode, Pi and Claustrum accounts to the Codex plugin.
 // Selected OpenCode accounts enter the native provider-auth branch with its
 // extra-account isolation guard; the default account keeps native fallback.
 
@@ -465,6 +465,20 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     };
     accounts.push(buildAccountDescriptor(piId, "Pi", parsedPi.accountIdFromBlock, "pi"));
   }
+  if (ctx.host.claustrum) {
+    try {
+      var entries = JSON.parse(ctx.host.claustrum.discoverAccounts());
+      for (var vi = 0; vi < entries.length; vi++) {
+        var vault = entries[vi];
+        var vaultId = "claustrum:" + vault.credentialId;
+        routes[vaultId] = { origin: "claustrum", credentialId: vault.credentialId, accountId: vault.accountId, type: "ready" };
+        accounts.push(buildAccountDescriptor(vaultId, vault.name, vault.accountId, "claustrum"));
+      }
+    } catch (error) {
+      routes["claustrum-error"] = { type: "error", error: String(error) };
+      accounts.push(buildAccountDescriptor("claustrum-error", "Claustrum", null, "claustrum"));
+    }
+  }
   return accounts;
 }
 
@@ -494,7 +508,21 @@ function patchLoadAuthFromProviderAccount(originalLoadAuth, ctx) {
     throw "Token persistence failed for account " + accountId;
   }
 
+  if (route.origin === "claustrum") readVaultCredential(ctx, route);
   return buildAuthStateFromCredential(route.credential, route);
+}
+
+function readVaultCredential(ctx, route) {
+  var credential;
+  try {
+    credential = JSON.parse(ctx.host.claustrum.getCredential(route.credentialId));
+  } catch (error) {
+    throw String(error);
+  }
+  route.version = credential.recordVersion;
+  route.accountId = credential.accountId;
+  route.credential = { access_token: credential.accessToken, refresh_token: "", expiresAt: credential.expiresAt };
+  return route.credential;
 }
 
 function patchSaveAuth(originalSaveAuth, ctx, authState) {
@@ -519,6 +547,7 @@ function patchSaveAuth(originalSaveAuth, ctx, authState) {
     throw "Token persistence failed for account " + accountId;
   }
 
+  if (route.origin === "claustrum") throw "Claustrum owns credential persistence.";
   var tokens = authState && authState.auth && authState.auth.tokens;
   if (!tokens) return false;
 
@@ -566,6 +595,17 @@ function patchRefreshToken(originalRefreshToken, ctx, authState) {
     throw "Token persistence failed for account " + accountId;
   }
 
+  if (route.origin === "claustrum") {
+    var previousVersion = route.version;
+    readVaultCredential(ctx, route);
+    if (route.version <= previousVersion) {
+      throw "Claustrum returned no newer credential after authentication failure; retry on the next refresh.";
+    }
+    var current = buildAuthStateFromCredential(route.credential, route);
+    authState.auth = current.auth;
+    authState.expiresAt = current.expiresAt;
+    return current.auth.tokens.access_token;
+  }
   if (route.origin === "pi") {
     return ctx.host.fs.withAuthFileLock(route.path, function () {
       var scoped = Object.create(ctx);
@@ -653,16 +693,19 @@ function patchIsExtraAccountInstance(original, ctx) {
 
 function patchNeedsRefresh(original, ctx, auth, nowMs) {
   var route = routes[ctx.account.id];
+  if (route && route.origin === "claustrum") return false;
   return route && route.origin === "pi" ? route.credential.expiresAt <= nowMs + 300000 : original(ctx, auth, nowMs);
 }
 
 function patchQueryTokenUsage(original, ctx) {
   var route = routes[ctx.account.id];
-  // Local Codex logs do not identify a Pi login.
-  return route && route.origin === "pi" ? { status: "no_runner", data: null } : original(ctx);
+  // Native logs cannot be attributed to externally managed accounts.
+  return route && (route.origin === "pi" || route.origin === "claustrum") ? { status: "no_runner", data: null } : original(ctx);
 }
 
 function patchReloadAuthState(original, ctx, authState) {
+  var vaultRoute = routes[ctx.account.id];
+  if (vaultRoute && vaultRoute.origin === "claustrum") return { status: "unchanged", authState: authState };
   if (!authState || (authState.source !== "opencode" && authState.source !== "pi")) return original(ctx, authState);
   var route = routes[ctx.account.id];
   if (route.origin === "pi") {
@@ -710,7 +753,16 @@ function patchProbeWithAuthState(original, ctx, authState) {
 }
 
 function patchFetchUsage(original, ctx, token, accountId) {
+  var route = routes[ctx.account.id];
+  if (route && route.origin === "claustrum") accountId = route.accountId;
   var response = original(ctx, token, accountId);
+  if (route && route.origin === "claustrum" && response.status === 401) {
+    try {
+      ctx.host.claustrum.reportAuthFailure(route.credentialId, route.version, response.status);
+    } catch (_) {
+      logWarn(ctx, "Failed to report provider authentication failure to Claustrum.");
+    }
+  }
   if (probeFrame && response && response.status >= 200 && response.status < 300) {
     probeFrame.successfulUsage = { token: token, accountId: accountId };
   }

@@ -38,12 +38,15 @@ fn selected_routes(id: &str, selection: &str, options: Value) -> (Vec<Value>, Va
         function loadCredentials(ctx) {return {oauth:{accessToken:'native-claude'}};}
         function saveCredentials() {}
         function refreshToken() {}
+        function needsRefresh() {return false;}
+        function fetchUsage() {return {status:200};}
         function queryTokenUsage() {}
         function selectedToken(ctx) {return loadCredentials(ctx).oauth.accessToken;}
         "#
     } else {
         r#"
         function loadApiKey(ctx) {return 'native-router';}
+        function requestJson() {return {status:200};}
         function creditsLines() {return [];}
         function appendSpend() {}
         function selectedToken(ctx) {return loadApiKey(ctx);}
@@ -492,7 +495,13 @@ fn opencode_watch_survives_daemon_clear_discover_replace_lifecycle() {
                         panic!("replace after discovery");
                     };
                     assert_eq!(replaced, provider_id);
-                    assert_eq!(files.len(), 2);
+                    assert_eq!(
+                        files
+                            .iter()
+                            .filter(|file| file.path == expected_path)
+                            .count(),
+                        1
+                    );
                     let auth = files
                         .iter()
                         .find(|file| file.path == expected_path)

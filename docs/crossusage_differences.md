@@ -203,3 +203,14 @@ valid UTF-8 and at most 4096 bytes; the trimmed token permits ASCII letters,
 digits and `-._`. Missing, unreadable or invalid input adds no directory. Shell
 profiles and NVM commands are not executed. These controlled command/SDK checks
 do not establish package-manager, registry or live-provider interoperability.
+
+## Claustrum credential source
+
+The first-party host adds `host.claustrum` for Claude, Codex and OpenRouter.
+It discovers granted native-protocol credentials through Claustrum's scoped API
+and supplies access tokens in memory only. It does not expose database or
+master-key access, import upstream's GUI credential store, or attribute native
+local logs to vault accounts. Claustrum owns OAuth renewal and persistence.
+Registration is explicit through `claustrum-enroll`; normal startup does not
+register a consumer or create its configuration. See [setup and limits](claustrum.md)
+and the [host bridge contract](plugin-overrides.md#claustrum-credentials).

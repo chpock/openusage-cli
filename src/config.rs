@@ -23,6 +23,7 @@ pub enum AuthSource {
     Native,
     Opencode,
     Pi,
+    Claustrum,
 }
 
 impl AuthSource {
@@ -31,12 +32,17 @@ impl AuthSource {
             Self::Native => "native",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Claustrum => "claustrum",
         }
     }
 }
 
-pub const DEFAULT_AUTH_SOURCES: &[AuthSource] =
-    &[AuthSource::Native, AuthSource::Opencode, AuthSource::Pi];
+pub const DEFAULT_AUTH_SOURCES: &[AuthSource] = &[
+    AuthSource::Native,
+    AuthSource::Opencode,
+    AuthSource::Pi,
+    AuthSource::Claustrum,
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -285,7 +291,7 @@ enabled_plugins:
 # Allowed credential sources, matched against discovered account origin.
 # Plugin ID entries replace default; [] disables all sources for that plugin.
 enabled_auth_sources:
-  default: [native, opencode, pi]
+  default: [native, opencode, pi, claustrum]
 
 # Directory for provider data/cache. null = platform default.
 # app_data_dir: /path/to/app-data
@@ -398,6 +404,24 @@ mod tests {
     }
 
     #[test]
+    fn claustrum_is_a_default_source_without_extending_explicit_lists() {
+        let source: AuthSource = serde_json::from_str("\"claustrum\"")
+            .expect("Claustrum must be an accepted authentication source");
+        assert_eq!(source.as_str(), "claustrum");
+        assert!(DEFAULT_AUTH_SOURCES.contains(&source));
+        let explicit: EnabledAuthSources = serde_yaml::from_str(
+            "default: [native, opencode, pi]\nclaude: [claustrum]\ncodex: []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.for_plugin("openrouter"),
+            &[AuthSource::Native, AuthSource::Opencode, AuthSource::Pi]
+        );
+        assert_eq!(explicit.for_plugin("claude"), &[source]);
+        assert!(explicit.for_plugin("codex").is_empty());
+    }
+
+    #[test]
     fn auth_sources_resolves_defaults_overrides_and_empty_lists() {
         let sources: EnabledAuthSources =
             serde_yaml::from_str("default: [opencode]\ncodex: [native, native]\ncopilot: []\n")
@@ -414,7 +438,7 @@ mod tests {
         assert_eq!(sources.for_plugin("codex"), &[AuthSource::Opencode]);
         assert_eq!(
             serde_json::to_value(sources.with_builtin_default()).expect("serialize sources"),
-            serde_json::json!({ "default": ["native", "opencode", "pi"], "codex": ["opencode"] })
+            serde_json::json!({ "default": ["native", "opencode", "pi", "claustrum"], "codex": ["opencode"] })
         );
     }
 

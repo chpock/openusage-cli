@@ -1,5 +1,8 @@
 use super::hermetic::HermeticPaths;
-use openusage_cli::plugin_engine::{manifest, runtime};
+use openusage_cli::{
+    config::{AuthSource, DEFAULT_AUTH_SOURCES},
+    plugin_engine::{manifest, runtime},
+};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -36,11 +39,11 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
     let harness = format!(
         r#";(function () {{
             var ctx = globalThis.__openusage_ctx;
-            var options = {options}, path = {path};
+            var options = {options}, path = {path}, vaultTokenPath = {vault_token_path};
             var authPath = options.authPath || '~/.local/share/opencode/auth.json';
             var providerKey = options.providerKey || 'anthropic';
             var prefix = options.prefix || 'oc';
-            var observed = {{requests: [], writes: [], subscriptions: [], localUsage: [], locks: [], violations: []}};
+            var observed = {{requests: [], writes: [], subscriptions: [], localUsage: [], locks: [], violations: [], vaultDiscovery: 0, vaultReads: [], vaultReports: []}};
             var write = ctx.host.fs.writeText;
             var read = ctx.host.fs.readText;
             var subscribe = ctx.host.fs.subscribeFile;
@@ -59,6 +62,30 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                 return withLock(file, operation);
             }};
             function persist() {{ write(path, JSON.stringify(observed)); }}
+            if (options.claustrum) {{
+                var vault = options.claustrum;
+                ctx.host.claustrum = {{
+                    discoverAccounts: function () {{
+                        observed.vaultDiscovery++; persist();
+                        ctx.host.fs.subscribeFile(vaultTokenPath);
+                        if (vault.discoveryError) throw new Error(vault.discoveryError);
+                        return JSON.stringify(vault.accounts || []);
+                    }},
+                    getCredential: function (id) {{
+                        observed.vaultReads.push(id); persist();
+                        if (vault.readErrors && vault.readErrors[id]) throw new Error(vault.readErrors[id]);
+                        var credential = Object.assign({{}}, vault.credentials[id]);
+                        if (options.retryVault && observed.vaultReports.some(function(report) {{ return report.id === id; }})) {{
+                            credential.accessToken += '-renewed';
+                            credential.recordVersion += 1;
+                        }}
+                        return JSON.stringify(credential);
+                    }},
+                    reportAuthFailure: function (id, version, status) {{
+                        observed.vaultReports.push({{id:id,version:version,status:status}}); persist();
+                    }}
+                }};
+            }}
             ctx.host.fs.subscribeFile = function (file) {{
                 observed.subscriptions.push(file); persist();
                 return subscribe(file);
@@ -101,6 +128,8 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                     return {{status:200, headers:{{}}, bodyText:JSON.stringify(body)}};
                 }}
                 var token = request.headers.Authorization;
+                if (options.rejectVault && token.indexOf('vault-') >= 0) return {{status:options.rejectVaultStatus || 401, headers:{{}}, bodyText:'{{"error":{{"code":"insufficient_permissions"}}}}'}};
+                if (options.retryVault && token.indexOf('vault-') >= 0 && token.indexOf('-renewed') < 0 && url.indexOf('usage') >= 0) return {{status:401, headers:{{}}, bodyText:'{{}}'}};
                 if ((options.reject && token.indexOf('oc-') >= 0) || (options.rejectPi && token.indexOf('pi-') >= 0)) return {{status:401, headers:{{}}, bodyText:'{{}}'}};
                 if (options.retryPi && (token === 'Bearer pi-claude' || token === 'Bearer pi-codex') && (url.endsWith('/usage'))) return {{status:401, headers:{{}}, bodyText:'{{}}'}};
                 if (options.retry && token === 'Bearer oc-claude' && url === 'https://api.anthropic.com/api/oauth/usage') {{
@@ -139,6 +168,11 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
         "#,
         options = options,
         path = json!(observation.to_string_lossy()),
+        vault_token_path = json!(
+            openusage_cli::claustrum::token_path()
+                .unwrap()
+                .to_string_lossy()
+        ),
     );
     plugin.entry_script = harness + plugin.entry_script.as_str();
     plugin
@@ -160,13 +194,23 @@ pub fn observed(paths: &HermeticPaths) -> Value {
 }
 
 pub fn probe(paths: &HermeticPaths, id: &str, options: Value) -> (Vec<Value>, Value) {
+    probe_with_sources(paths, id, options, DEFAULT_AUTH_SOURCES)
+}
+
+pub fn probe_with_sources(
+    paths: &HermeticPaths,
+    id: &str,
+    options: Value,
+    auth_sources: &[AuthSource],
+) -> (Vec<Value>, Value) {
     let plugin = install(paths, id, options);
-    let result = runtime::run_probe_in_sandbox(
+    let result = runtime::run_probe_in_sandbox_with_auth_sources(
         &plugin,
         &paths.app_data,
         "test",
         Some(&paths.overrides),
         &paths.root,
+        auth_sources,
     );
     assert!(
         result

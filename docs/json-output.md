@@ -137,7 +137,7 @@ inside otherwise successful queries are represented in snapshots and need not
 cause a nonzero exit status. A successful local query is not proof every initial
 probe succeeded; an initialization-time refresh failure can leave the result
 empty. `help`, `version`, `show-default-config`, daemon startup and service
-installation are not covered by the query JSON contract; their output is text
+installation and `claustrum-enroll` are not covered by the query JSON contract; their output is text
 or, for `show-default-config`, YAML.
 
 ## Usage snapshots
@@ -231,7 +231,7 @@ Complete snapshot with a warning:
 | Property | Type | Presence | Meaning |
 | --- | --- | --- | --- |
 | `account.id` | string | Always | Opaque, provider-scoped output account ID |
-| `account.origin` | string | Always | Credential-source identifier; currently `native`, `opencode` or `pi` for enabled sources |
+| `account.origin` | string | Always | Credential-source identifier; currently `native`, `opencode`, `pi` or `claustrum` for enabled sources |
 | `account.isActive` | boolean | Always | Activity annotation supplied by discovery, defaulting to `true`; not a success or freshness flag |
 | `account.name` | string | Optional | Human-readable account label, when discovery provides one |
 
@@ -244,7 +244,9 @@ skip a probe; source selection is separate from this annotation.
 Single-account providers use `id: "default"`, `origin: "native"` and
 `isActive: true`. Discovery can add accounts such as `opencode-0` and `pi-0`.
 The bundled Codex, Copilot, Claude and OpenRouter overrides label Pi accounts with
-`origin: "pi"` and `name: "Pi"`. There is no separate public `source` field. When descriptor
+`origin: "pi"` and `name: "Pi"`. Claude, Codex and OpenRouter may also expose
+`origin: "claustrum"` accounts with credential-derived IDs and labels. There is no
+separate public `source` field. When descriptor
 IDs collide, the host can emit deterministic IDs prefixed `acc_v1_` to preserve
 uniqueness. Clients must treat both original and generated IDs as opaque; an ID
 is not guaranteed unchanged after the credential identity or discovery topology
@@ -755,7 +757,7 @@ resolved CLI/config/default selection and discovered plugin availability.
   "existingInstancePolicy": "error",
   "pluginsDir": "/usr/share/openusage-cli/plugins",
   "enabledPlugins": ["codex", "copilot"],
-  "enabledAuthSources": { "default": ["native", "opencode", "pi"], "codex": ["opencode"] },
+  "enabledAuthSources": { "default": ["native", "opencode", "pi", "claustrum"], "codex": ["opencode"] },
   "availablePlugins": { "active": ["codex", "copilot"], "inactive": ["claude"] },
   "appDataDir": "/home/example/.local/share/openusage-cli",
   "pluginOverridesDir": "/usr/share/openusage-cli/plugin-overrides",
@@ -774,7 +776,7 @@ resolved CLI/config/default selection and discovered plugin availability.
 | `existingInstancePolicy` | string | Always | `error`, `ignore` or `replace` |
 | `pluginsDir` | string or null | Always | Resolved plugin directory; normally populated |
 | `enabledPlugins` | array of strings | Always | Enabled-plugin selection masks, not necessarily expanded IDs |
-| `enabledAuthSources` | object mapping to arrays of strings | Always | `default` and optional exact plugin-ID policies; source values currently `native`, `opencode`, `pi` |
+| `enabledAuthSources` | object mapping to arrays of strings | Always | `default` and optional exact plugin-ID policies; source values currently `native`, `opencode`, `pi`, `claustrum` |
 | `availablePlugins` | object | Always | Active and inactive successfully discovered plugin IDs |
 | `availablePlugins.active` | array of strings | Always | Enabled IDs, regardless of account visibility or probe success |
 | `availablePlugins.inactive` | array of strings | Always | Discovered but disabled IDs |
@@ -813,7 +815,7 @@ Complete wrapped direct-config example:
     "existingInstancePolicy": "error",
     "pluginsDir": "/usr/share/openusage-cli/plugins",
     "enabledPlugins": ["*"],
-    "enabledAuthSources": { "default": ["native", "opencode", "pi"] },
+    "enabledAuthSources": { "default": ["native", "opencode", "pi", "claustrum"] },
     "availablePlugins": { "active": ["codex"], "inactive": [] },
     "appDataDir": "/home/example/.local/share/openusage-cli",
     "pluginOverridesDir": null,

@@ -610,6 +610,7 @@ fn inject_host_api_with_filesystem_policy<'js>(
     super::chromium_cookies::inject(ctx, &host, filesystem_policy.clone())?;
     inject_env(ctx, &host, plugin_id)?;
     inject_http(ctx, &host, plugin_id)?;
+    super::claustrum_host::inject(ctx, &host, plugin_id, filesystem_policy.clone())?;
     inject_local_logs(ctx, &host, filesystem_policy.clone())?;
     super::cursor_remote::inject(
         ctx,

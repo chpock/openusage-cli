@@ -47,6 +47,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "query",
     "show-default-config",
     "install-systemd-unit",
+    "claustrum-enroll",
     "version",
     "help",
 ];
@@ -243,6 +244,10 @@ enum ModeCommand {
     #[command(name = "install-systemd-unit")]
     InstallSystemdUnit,
 
+    /// Register Claustrum access and grant read access to the llm-provider category
+    #[command(name = "claustrum-enroll")]
+    ClaustrumEnroll,
+
     /// Print version information
     Version,
 }
@@ -301,6 +306,12 @@ async fn main() -> Result<()> {
     if matches!(&cli.command, Some(ModeCommand::InstallSystemdUnit)) {
         install_user_systemd_unit()?;
         return Ok(());
+    }
+
+    if matches!(&cli.command, Some(ModeCommand::ClaustrumEnroll)) {
+        return tokio::task::spawn_blocking(openusage_cli::claustrum::enroll)
+            .await
+            .context("Claustrum enrollment task failed")?;
     }
 
     if matches!(&cli.command, Some(ModeCommand::Version)) {
@@ -1476,6 +1487,7 @@ impl RuntimeCli {
             Some(
                 ModeCommand::ShowDefaultConfig
                 | ModeCommand::InstallSystemdUnit
+                | ModeCommand::ClaustrumEnroll
                 | ModeCommand::Version,
             ) => {
                 anyhow::bail!("internal error: non-runtime command reached runtime option resolver")

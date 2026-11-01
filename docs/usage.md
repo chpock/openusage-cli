@@ -51,6 +51,7 @@ For daemon operation patterns (standalone vs systemd), see [daemon-modes.md](dae
 - `query`: one-shot JSON output (`--type=usage|plugins|config`)
 - `run-daemon`: start daemon mode
 - `show-default-config`: print default `config.yaml` template
+- `claustrum-enroll`: register Claustrum access if needed and grant read access to the `llm-provider` category, including future members; see [setup](claustrum.md)
 - `install-systemd-unit`: create `~/.config/systemd/user/openusage-cli.service`
 - `version`: print version
 - `help`: print help
@@ -65,7 +66,7 @@ Runtime flags (`query`, `run-daemon`):
 
 - `--plugins-dir <path>`
 - `--enabled-plugins <csv-globs>` (default: `*`)
-- `--enabled-auth-sources <yaml-or-json-object>` (default: `{"default":["native","opencode","pi"]}`)
+- `--enabled-auth-sources <yaml-or-json-object>` (default: `{"default":["native","opencode","pi","claustrum"]}`)
 - `--app-data-dir <path>`
 - `--plugin-overrides-dir <path>`
 
