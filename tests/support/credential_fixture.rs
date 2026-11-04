@@ -151,6 +151,13 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                     return {{status:200, headers:{{}}, bodyText:JSON.stringify({{data:{{usage_daily:1.25}}}})}};
                 }}
                 var used = token.indexOf('native-') >= 0 ? 11 : token.indexOf('pi-') >= 0 ? 63 : 37;
+                if (url === 'https://opencode.ai/zen/go/v1/usage') {{
+                    return {{status:200, headers:{{}}, bodyText:JSON.stringify({{usage:{{
+                        rolling:{{percent:used,resetsAt:'2099-01-01T05:00:00Z'}},
+                        weekly:{{percent:40,resetsAt:'2099-01-08T00:00:00Z'}},
+                        monthly:{{percent:8,resetsAt:'2099-02-01T00:00:00Z'}}
+                    }}}})}};
+                }}
                 if (url === 'https://chatgpt.com/backend-api/wham/usage') {{
                     return {{status:200, headers:{{}}, bodyText:JSON.stringify({{plan_type:'plus',rate_limit:{{primary_window:{{used_percent:used,limit_window_seconds:18000,reset_at:4070908800}}}},rate_limit_reset_credits:{{available_count:1}}}})}};
                 }}
@@ -184,12 +191,6 @@ pub fn observed(paths: &HermeticPaths) -> Value {
     )
     .unwrap();
     assert_eq!(observed["violations"], json!([]), "{observed}");
-    assert!(
-        observed["subscriptions"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(format!("~/{AUTH}")))
-    );
     observed
 }
 
@@ -212,12 +213,13 @@ pub fn probe_with_sources(
         &paths.root,
         auth_sources,
     );
+    let subscription = if id == "opencode-go" { PI_AUTH } else { AUTH };
     assert!(
         result
             .subscriptions
             .iter()
-            .any(|s| s.path == paths.root.join(AUTH)),
-        "missing OpenCode subscription: {:?}",
+            .any(|s| s.path == paths.root.join(subscription)),
+        "missing {subscription} subscription: {:?}",
         result.outputs.iter().map(|o| &o.lines).collect::<Vec<_>>()
     );
     let outputs = result
@@ -226,6 +228,12 @@ pub fn probe_with_sources(
         .map(|o| serde_json::to_value(o).unwrap())
         .collect();
     let mut observation = observed(paths);
+    assert!(
+        observation["subscriptions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("~/{subscription}")))
+    );
     observation["collectedSubscriptions"] = json!(result.subscriptions.iter().map(|subscription| json!({"path":subscription.path,"existed":subscription.existed_at_declaration})).collect::<Vec<_>>());
     (outputs, observation)
 }

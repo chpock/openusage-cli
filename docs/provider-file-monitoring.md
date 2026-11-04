@@ -235,7 +235,7 @@ do not subscribe to `accounts.json` or the config-directory auth candidate.
 
 ## Pi authentication file
 
-Codex, Copilot, Claude and OpenRouter additionally predeclare
+Codex, Copilot, Claude, OpenRouter and OpenCode Go predeclare
 `~/.pi/agent/auth.json` during override evaluation, including when absent or
 excluded by source selection. The declaration is collected through the same
 `ClearProvider` → discovery → `ReplaceProvider` lifecycle. Creation, repair,

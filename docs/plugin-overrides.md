@@ -75,7 +75,7 @@ fields:
   the runtime assigns `"native"` as the default. Known values:
   - `"native"` — credentials supplied by the original plugin.
   - `"opencode"` — OpenCode auth file credentials (Codex, Copilot, Claude and OpenRouter overrides).
-  - `"pi"` — Pi auth file credentials (the same four overrides).
+  - `"pi"` — Pi auth file credentials (Codex, Copilot, Claude, OpenRouter and OpenCode Go overrides).
   - `"claustrum"` — authorized vault accounts for Claude, Codex and OpenRouter.
   - Future releases may introduce additional identifiers.
 - `name` (optional string) — display label propagated to output
@@ -223,8 +223,8 @@ specified below.
 
 ### Pi credentials
 
-Codex, Copilot, Claude and OpenRouter also read **only**
-`~/.pi/agent/auth.json`. This fixed path is not overridden by
+Codex, Copilot, Claude, OpenRouter and OpenCode Go read **only**
+`~/.pi/agent/auth.json` for Pi credentials. This fixed path is not overridden by
 `PI_CODING_AGENT_DIR`. Each present provider entry adds a distinct `pi-0` account
 with `origin: "pi"` and name `Pi`; a collision with an existing Codex/Copilot
 route reserves the next free `pi-*` identifier. Selection remains in the core.
@@ -236,6 +236,7 @@ Selected Pi credentials never fall back to OpenCode or native credentials.
 | Codex | `openai-codex` | OAuth fields above plus nonempty `accountId` |
 | Copilot | `github-copilot` | `type: "oauth"`, string `access`, nonempty `refresh`, finite nonnegative epoch-ms `expires` |
 | OpenRouter | `openrouter` | `type: "api_key"` with a literal nonempty `key`, or `type: "oauth"` with nonempty `access`, empty `refresh` and finite nonnegative `expires` |
+| OpenCode Go | `opencode-go` | `type: "api_key"` with a literal nonempty `key` |
 
 Pi's newer `openai` OAuth entry is **not** an alias for `openai-codex` and is
 not read by the Codex override: its client, refresh protocol and API resource
@@ -243,11 +244,14 @@ are different. Ordinary Anthropic/OpenAI API keys do not provide subscription
 quota access. Copilot uses `refresh`, which contains Pi's GitHub device-flow
 token; `access` is a short-lived inference token and is not used for usage.
 Copilot Enterprise credentials are rejected rather than sent to public GitHub.
-OpenRouter API-key command/environment expressions are rejected, never executed
-or transmitted as keys; credential-local `env` resolution is not implemented.
-OpenRouter retains its independent USD correction and never writes Pi credentials.
+OpenRouter and OpenCode Go API-key command/environment expressions are rejected,
+never executed or transmitted as keys; credential-local `env` resolution is not
+implemented. OpenRouter retains its independent USD correction. Neither provider
+writes Pi credentials. OpenCode Go reuses the native official usage API; its
+original OpenCode credential/database/history paths remain the `native` account,
+not an additional `opencode` source.
 
-All four overrides subscribe to the Pi file during evaluation, even when absent
+All five overrides subscribe to the Pi file during evaluation, even when absent
 or excluded from account probes. Missing/whitespace-only files and absent provider
 keys add no Pi account. Unreadable/malformed documents and invalid present entries
 produce Pi error accounts; other sources still probe independently.

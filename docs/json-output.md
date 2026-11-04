@@ -243,7 +243,7 @@ skip a probe; source selection is separate from this annotation.
 
 Single-account providers use `id: "default"`, `origin: "native"` and
 `isActive: true`. Discovery can add accounts such as `opencode-0` and `pi-0`.
-The bundled Codex, Copilot, Claude and OpenRouter overrides label Pi accounts with
+The bundled Codex, Copilot, Claude, OpenRouter and OpenCode Go overrides label Pi accounts with
 `origin: "pi"` and `name: "Pi"`. Claude, Codex and OpenRouter may also expose
 `origin: "claustrum"` accounts with credential-derived IDs and labels. There is no
 separate public `source` field. When descriptor

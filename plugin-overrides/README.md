@@ -84,6 +84,17 @@ fallback and request/parsing behavior remain unchanged.
 Details: [CU-005](../docs/upstream-plugin-workarounds.md#cu-005-gemini-apps-cookie-profile-selection)
 and [Chromium source boundaries](../docs/crossusage_differences.md#chromium-cookie-sources).
 
+## [opencode-go.js](opencode-go.js)
+
+Adds a separate Pi account from `~/.pi/agent/auth.json` using the `opencode-go`
+entry with `type: "api_key"` and a literal nonempty `key`. Native credentials and
+history remain separate; Pi requests use the original official usage API without
+credential writes or cross-source fallback. Subscribes to the Pi file even when
+absent or excluded by source selection.
+
+Details: [Pi credentials](../docs/plugin-overrides.md#pi-credentials).
+This is a first-party feature, not a temporary upstream-bug repair.
+
 ## Maintenance
 
 Before removing a temporary correction, follow the register's

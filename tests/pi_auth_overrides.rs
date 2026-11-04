@@ -482,9 +482,12 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let plugins: Vec<_> = manifest::load_plugins_from_dir(&root.join("vendor/crossusage/plugins"))
         .into_iter()
-        .filter(|plugin| PROVIDERS.iter().any(|(id, _)| *id == plugin.manifest.id))
+        .filter(|plugin| {
+            plugin.manifest.id == "opencode-go"
+                || PROVIDERS.iter().any(|(id, _)| *id == plugin.manifest.id)
+        })
         .collect();
-    assert_eq!(plugins.len(), 4);
+    assert_eq!(plugins.len(), 5);
     for plugin in &plugins {
         let file = format!("{}.js", plugin.manifest.id);
         fs::copy(
@@ -506,7 +509,7 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
         let path = paths.root.join(PI_AUTH);
         let monitor = tokio::spawn(async move {
             for exists in [false, true, false] {
-                for _ in 0..4 {
+                for _ in 0..5 {
                     let ProviderWatchCommand::ClearProvider { provider_id, ack } =
                         rx.recv().await.unwrap()
                     else {
@@ -547,4 +550,235 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
         .await
         .expect("watch acknowledgements complete");
     });
+}
+
+#[test]
+fn pi_opencode_go_key_is_separate_from_native_and_uses_official_usage_api() {
+    let Some(paths) =
+        hermetic::enter("pi_opencode_go_key_is_separate_from_native_and_uses_official_usage_api")
+    else {
+        return;
+    };
+    write(
+        &paths,
+        AUTH,
+        r#"{"opencode-go":{"type":"api","key":"native-go"}}"#,
+    );
+    let contents =
+        r#"{"opencode-go":{"type":"api_key","key":" pi-go "},"sibling":{"key":"untouched"}}"#;
+    write(&paths, PI_AUTH, contents);
+    let (outputs, observed) = probe(&paths, "opencode-go", json!({}));
+    assert_eq!(outputs.len(), 2, "{outputs:?}");
+    assert_eq!(outputs[0]["account"]["origin"], "native");
+    assert_eq!(line(&outputs[0], "Session")["used"], 11.0);
+    let output = pi(&outputs);
+    assert_eq!(output["plan"], "Go");
+    for (label, used, period) in [
+        ("Session", 63.0, 18_000_000_u64),
+        ("Weekly", 40.0, 604_800_000),
+        ("Monthly", 8.0, 2_592_000_000),
+    ] {
+        let metric = line(output, label);
+        assert_eq!(metric["used"], used);
+        assert_eq!(metric["limit"], 100.0);
+        assert_eq!(metric["format"], json!({"kind":"percent"}));
+        assert_eq!(metric["periodDurationMs"], period);
+    }
+    assert_eq!(
+        observed["requests"],
+        json!([
+            {"method":"GET","url":"https://opencode.ai/zen/go/v1/usage",
+             "headers":{"Authorization":"Bearer native-go","Accept":"application/json"},"timeoutMs":15000},
+            {"method":"GET","url":"https://opencode.ai/zen/go/v1/usage",
+             "headers":{"Authorization":"Bearer pi-go","Accept":"application/json"},"timeoutMs":15000}
+        ])
+    );
+    assert_eq!(observed["writes"], json!([]));
+    assert_eq!(
+        fs::read_to_string(paths.root.join(PI_AUTH)).unwrap(),
+        contents
+    );
+    assert!(!paths.root.join(format!("{PI_AUTH}.lock")).exists());
+    assert!(
+        observed["collectedSubscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |subscription| subscription["path"] == json!(paths.root.join(PI_AUTH))
+                    && subscription["existed"] == true
+            )
+    );
+}
+
+#[test]
+fn pi_opencode_go_source_selection_never_relabels_native_opencode_credentials() {
+    let Some(paths) = hermetic::enter(
+        "pi_opencode_go_source_selection_never_relabels_native_opencode_credentials",
+    ) else {
+        return;
+    };
+    use openusage_cli::config::AuthSource;
+    write(
+        &paths,
+        AUTH,
+        r#"{"opencode-go":{"type":"api","key":"native-go"}}"#,
+    );
+    write(
+        &paths,
+        PI_AUTH,
+        r#"{"opencode-go":{"type":"api_key","key":"pi-go"}}"#,
+    );
+    for (sources, expected) in [
+        (vec![AuthSource::Pi], Some(("pi", "pi-go"))),
+        (vec![AuthSource::Native], Some(("native", "native-go"))),
+        (vec![AuthSource::Opencode], None),
+        (vec![], None),
+    ] {
+        let (outputs, observed) =
+            credential_fixture::probe_with_sources(&paths, "opencode-go", json!({}), &sources);
+        assert_eq!(outputs.len(), usize::from(expected.is_some()));
+        assert_eq!(
+            observed["requests"].as_array().unwrap().len(),
+            outputs.len()
+        );
+        if let Some((origin, key)) = expected {
+            assert_eq!(outputs[0]["account"]["origin"], origin);
+            assert_eq!(
+                observed["requests"][0]["headers"]["Authorization"],
+                format!("Bearer {key}")
+            );
+        }
+        assert_eq!(observed["writes"], json!([]));
+    }
+}
+
+#[test]
+fn pi_opencode_go_missing_files_and_entries_do_not_add_accounts_or_create_files() {
+    let Some(paths) = hermetic::enter(
+        "pi_opencode_go_missing_files_and_entries_do_not_add_accounts_or_create_files",
+    ) else {
+        return;
+    };
+    write(
+        &paths,
+        AUTH,
+        r#"{"opencode-go":{"type":"api","key":"native-go"}}"#,
+    );
+    for contents in [
+        None,
+        Some(""),
+        Some(" \n\t"),
+        Some("{}"),
+        Some(r#"{"openrouter":{"type":"api_key","key":"wrong-provider"}}"#),
+    ] {
+        if let Some(contents) = contents {
+            write(&paths, PI_AUTH, contents);
+        } else {
+            assert!(!paths.root.join(PI_AUTH).exists());
+        }
+        let (outputs, observed) = probe(&paths, "opencode-go", json!({}));
+        assert_eq!(outputs.len(), 1, "{outputs:?}");
+        assert_eq!(outputs[0]["account"]["origin"], "native");
+        assert_eq!(line(&outputs[0], "Session")["used"], 11.0);
+        assert_eq!(observed["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(observed["writes"], json!([]));
+        assert_eq!(paths.root.join(PI_AUTH).exists(), contents.is_some());
+    }
+    fs::remove_file(paths.root.join(PI_AUTH)).unwrap();
+    write(
+        &paths,
+        PI_AUTH,
+        r#"{"opencode-go":{"type":"api_key","key":"pi-go"}}"#,
+    );
+    fs::remove_file(paths.root.join(AUTH)).unwrap();
+    let (outputs, observed) = probe(&paths, "opencode-go", json!({}));
+    assert_eq!(
+        outputs.len(),
+        1,
+        "absent native error must not hide Pi: {outputs:?}"
+    );
+    assert_eq!(line(pi(&outputs), "Session")["used"], 63.0);
+    assert_eq!(observed["requests"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn pi_opencode_go_invalid_credentials_are_visible_without_native_fallback() {
+    let Some(paths) =
+        hermetic::enter("pi_opencode_go_invalid_credentials_are_visible_without_native_fallback")
+    else {
+        return;
+    };
+    write(
+        &paths,
+        AUTH,
+        r#"{"opencode-go":{"type":"api","key":"native-go"}}"#,
+    );
+    let mut documents = vec!["{bad".to_owned(), "null".into(), "[]".into(), "42".into()];
+    for entry in [
+        Value::Null,
+        json!({}),
+        json!({"type":"api", "key":"wrong-format"}),
+        json!({"type":"oauth", "access":"wrong-format"}),
+        json!({"type":"api_key", "key":42}),
+        json!({"type":"api_key", "key":" "}),
+        json!({"type":"api_key", "key":"!echo secret"}),
+        json!({"type":"api_key", "key":"$OPENCODE_GO_API_KEY"}),
+        json!({"type":"api_key", "key":"${KEY}"}),
+    ] {
+        documents.push(json!({"opencode-go":entry}).to_string());
+    }
+    for contents in documents {
+        write(&paths, PI_AUTH, &contents);
+        let (outputs, observed) = probe(&paths, "opencode-go", json!({}));
+        assert_eq!(outputs.len(), 2, "{contents}: {outputs:?}");
+        assert!(!error(pi(&outputs)).is_empty());
+        assert_eq!(line(&outputs[0], "Session")["used"], 11.0);
+        assert_eq!(observed["requests"].as_array().unwrap().len(), 1);
+        assert_eq!(observed["writes"], json!([]));
+        assert_eq!(
+            fs::read_to_string(paths.root.join(PI_AUTH)).unwrap(),
+            contents
+        );
+        assert!(!paths.root.join(format!("{PI_AUTH}.lock")).exists());
+    }
+    fs::remove_file(paths.root.join(PI_AUTH)).unwrap();
+    fs::create_dir(paths.root.join(PI_AUTH)).unwrap();
+    let (outputs, observed) = probe(&paths, "opencode-go", json!({}));
+    assert_eq!(outputs.len(), 2);
+    assert!(!error(pi(&outputs)).is_empty());
+    assert_eq!(observed["requests"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn pi_opencode_go_rejected_key_does_not_retry_with_native_credentials() {
+    let Some(paths) =
+        hermetic::enter("pi_opencode_go_rejected_key_does_not_retry_with_native_credentials")
+    else {
+        return;
+    };
+    write(
+        &paths,
+        AUTH,
+        r#"{"opencode-go":{"type":"api","key":"native-go"}}"#,
+    );
+    write(
+        &paths,
+        PI_AUTH,
+        r#"{"opencode-go":{"type":"api_key","key":"pi-go"}}"#,
+    );
+    let (outputs, observed) = credential_fixture::probe_with_sources(
+        &paths,
+        "opencode-go",
+        json!({"rejectPi":true}),
+        &[openusage_cli::config::AuthSource::Pi],
+    );
+    assert_eq!(outputs.len(), 1);
+    assert!(error(pi(&outputs)).contains("key was rejected"));
+    assert_eq!(observed["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        observed["requests"][0]["headers"]["Authorization"],
+        "Bearer pi-go"
+    );
+    assert_eq!(observed["writes"], json!([]));
 }
