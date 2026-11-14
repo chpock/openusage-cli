@@ -672,3 +672,276 @@ fn host_auth_file_lock_checks_ownership_before_write_even_if_callback_catches_er
         json!({"writeFailed":true,"operationFailed":true,"content":"original","replacementIntact":true})
     );
 }
+
+fn http_rate_limit_fixture(paths: &HermeticPaths, response: Vec<u8>) -> Value {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "no rate-limit fixture connection"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("rate-limit fixture accept failed: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let count = stream.read(&mut buffer).unwrap();
+            assert!(
+                count > 0 && request.len() < 8192,
+                "incomplete fixture request"
+            );
+            request.extend_from_slice(&buffer[..count]);
+        }
+        stream.write_all(&response).unwrap();
+        stream.flush().unwrap();
+        let request = String::from_utf8(request).unwrap();
+        assert!(request.starts_with(
+            "GET /fixture?api_key=request-private-0123456789&mode=diagnostic HTTP/1.1\r\n"
+        ));
+        assert!(request.contains("authorization: Bearer request-private-0123456789\r\n"));
+    });
+    let result = probe(
+        paths,
+        &format!(
+            r#"
+        var result;
+        try {{
+            var response = ctx.host.http.request({{
+                url:'http://{address}/fixture?api_key=request-private-0123456789&mode=diagnostic',
+                headers:{{Authorization:'Bearer request-private-0123456789'}}, timeoutMs:2000
+            }});
+            result = {{ok:true,response:response}};
+        }} catch (error) {{ result = {{ok:false,error:String(error)}}; }}
+    "#
+        ),
+    );
+    server.join().unwrap();
+    result
+}
+
+#[test]
+fn host_http_429_logs_diagnostic_values_and_other_names_without_changing_response() {
+    let Some(paths) = hermetic::enter(
+        "host_http_429_logs_diagnostic_values_and_other_names_without_changing_response",
+    ) else {
+        return;
+    };
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        unsafe { std::env::remove_var(key) };
+    }
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    env_logger::Builder::new()
+        .filter_level(log::LevelFilter::Warn)
+        .format_timestamp(None)
+        .target(env_logger::Target::Pipe(Box::new(Capture(Arc::clone(
+            &logs,
+        )))))
+        .try_init()
+        .unwrap();
+
+    let long_policy = format!(
+        "\"minute\";q=100;w=60;description=\"{}\"",
+        "complete-policy-".repeat(50)
+    );
+    let diagnostic_headers = [
+        ("Retry-After", "Sat, 14 Nov 2026 15:00:00 GMT"),
+        ("retry-after-ms", "1500"),
+        ("x-ms-retry-after-ms", "2500"),
+        ("X-Should-Retry", "true"),
+        ("RateLimit", "\"minute\";r=0;t=60"),
+        ("RateLimit-Policy", long_policy.as_str()),
+        ("RateLimit-Limit", "100"),
+        ("X-RateLimit-Used", "100"),
+        ("X-Rate-Limit-Remaining", "0"),
+        ("anthropic-ratelimit-tokens-remaining", "0"),
+        ("anthropic-ratelimit-unified-status", "rejected"),
+        ("anthropic-priority-input-tokens-limit", "10000"),
+        ("X-Vendor-Quota-Remaining", "0"),
+        ("X-Vendor-Throttle-Reason", "quoted \"value\"\tremaining=0"),
+        ("X-Vendor-Backoff-Ms", "500"),
+        ("request-id", "req_fixture"),
+        ("X-Request-Id", "request-fixture"),
+        ("x-correlation-id", "correlation-fixture"),
+        ("x-amzn-requestid", "aws-request-fixture"),
+        ("x-amzn-errortype", "ThrottlingException"),
+        ("cf-ray", "ray-fixture"),
+        ("Date", "Sat, 14 Nov 2026 14:59:00 GMT"),
+    ];
+    let private = "response-private-0123456789";
+    let secret_headers = [
+        "Set-Cookie",
+        "Authorization",
+        "X-Api-Key",
+        "X-RateLimit-Auth-Token",
+        "X-Quota-Secret",
+        "X-Backoff-Cookie",
+        "X-Rate-Limit-Api-Key",
+        "anthropic-ratelimit-refresh-token",
+    ];
+    let email = "operator-private@example.invalid";
+    let api_key = "sk-private0123456789abcdef";
+    let description = format!("owner={email} credential={api_key}");
+    let body = r#"{"error":"rate_limit_error"}"#;
+    let mut response = format!(
+        "HTTP/1.1 429 Too Many Requests\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (name, value) in diagnostic_headers {
+        response.push_str(&format!("{name}: {value}\r\n"));
+    }
+    for name in secret_headers {
+        response.push_str(&format!("{name}: {private}\r\n"));
+    }
+    response.push_str(&format!("X-Acme-Budget-Left: unknown-private-0123456789\r\nX-RateLimit-Description: {description}\r\nX-RateLimit-Resource: requests\r\nX-RateLimit-Resource: tokens\r\n\r\n{body}"));
+    let result = http_rate_limit_fixture(&paths, response.into_bytes());
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["response"]["status"], 429);
+    assert_eq!(result["response"]["bodyText"], body);
+    assert_eq!(
+        result["response"]["headers"]["x-ratelimit-resource"],
+        "tokens"
+    );
+    assert_eq!(result["response"]["headers"]["set-cookie"], private);
+    assert_eq!(
+        result["response"]["headers"]["x-acme-budget-left"],
+        "unknown-private-0123456789"
+    );
+    assert_eq!(
+        result["response"]["headers"]["x-ratelimit-description"],
+        description
+    );
+
+    let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = output
+        .lines()
+        .filter_map(|line| line.split_once("rate-limit response (429): "))
+        .collect();
+    assert_eq!(lines.len(), 1, "missing or split diagnostic: {output}");
+    assert!(lines[0].0.contains("[plugin:host-contract] HTTP GET"));
+    assert!(lines[0].0.contains("&mode=diagnostic"));
+    let diagnostics: Value = serde_json::from_str(lines[0].1).unwrap();
+    for (name, value) in diagnostic_headers {
+        assert_eq!(
+            diagnostics["headers"][name.to_ascii_lowercase()],
+            json!([value]),
+            "missing {name}: {output}"
+        );
+        assert_eq!(
+            result["response"]["headers"][name.to_ascii_lowercase()],
+            value
+        );
+    }
+    assert_eq!(
+        diagnostics["headers"]["x-ratelimit-resource"],
+        json!(["requests", "tokens"])
+    );
+    let other = diagnostics["otherHeaderNames"].as_array().unwrap();
+    for name in
+        secret_headers
+            .into_iter()
+            .chain(["X-Acme-Budget-Left", "Content-Length", "Connection"])
+    {
+        assert!(
+            other.contains(&json!(name.to_ascii_lowercase())),
+            "missing name {name}: {output}"
+        );
+        assert!(
+            diagnostics["headers"]
+                .get(name.to_ascii_lowercase())
+                .is_none()
+        );
+    }
+    for secret in [
+        private,
+        "unknown-private-0123456789",
+        "request-private-0123456789",
+        email,
+        api_key,
+    ] {
+        assert!(
+            !output.contains(secret),
+            "synthetic secret leaked: {output}"
+        );
+    }
+
+    for status in [200, 401, 403, 500] {
+        logs.lock().unwrap().clear();
+        let result = http_rate_limit_fixture(&paths, format!("HTTP/1.1 {status} Fixture\r\nRetry-After: 120\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").into_bytes());
+        assert_eq!(result["response"]["status"], status);
+        assert_eq!(result["response"]["headers"]["retry-after"], "120");
+        assert!(
+            logs.lock().unwrap().is_empty(),
+            "non-429 response gained warning diagnostics"
+        );
+    }
+    for (extra_header, declared_length, body, expected_ok) in [
+        (b"".as_slice(), 2, "ok", true),
+        (b"Retry-After: 120\r\n".as_slice(), 100, "short", false),
+        (b"X-RateLimit-Reason: \xff\r\n".as_slice(), 2, "ok", false),
+    ] {
+        logs.lock().unwrap().clear();
+        let mut response = format!("HTTP/1.1 429 Too Many Requests\r\nContent-Length: {declared_length}\r\nConnection: close\r\n").into_bytes();
+        response.extend_from_slice(extra_header);
+        response.extend_from_slice(format!("\r\n{body}").as_bytes());
+        let result = http_rate_limit_fixture(&paths, response);
+        assert_eq!(result["ok"], expected_ok);
+        let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let line = output
+            .lines()
+            .find_map(|line| {
+                line.split_once("rate-limit response (429): ")
+                    .map(|(_, value)| value)
+            })
+            .expect("429 diagnostics must precede header validation and body read");
+        let diagnostics: Value = serde_json::from_str(line).unwrap();
+        if extra_header.is_empty() {
+            assert_eq!(diagnostics["headers"], json!({}));
+        } else if declared_length == 100 {
+            assert_eq!(diagnostics["headers"]["retry-after"], json!(["120"]));
+        } else {
+            assert_eq!(
+                diagnostics["headers"]["x-ratelimit-reason"],
+                json!(["\u{fffd}"])
+            );
+        }
+    }
+}

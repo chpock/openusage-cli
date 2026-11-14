@@ -165,6 +165,49 @@ redaction convention is retained; it is not a guarantee that every arbitrary
 secret representation can be recognized. No live credentials were used to
 validate these patterns.
 
+### HTTP 429 response headers
+
+For `host.http.request` responses with status 429, the Rust bridge emits an
+additional `WARN` record containing the plugin ID, method, redacted URL and
+single-line JSON: `rate-limit response (429): {"headers":{...},"otherHeaderNames":[...]}`.
+Use `--log-level=warn` or a more verbose level to see it; the built-in `error`
+level suppresses it. This does not cover separate native Rust HTTP clients,
+such as Cursor's usage-events client.
+
+`headers` contains redacted values for rate-limit, retry-after, throttling,
+quota and backoff name families (including hyphen/underscore spelling variants),
+Anthropic priority quotas, `x-should-retry`, `date`, and request correlation
+fields (`request-id`, `x-request-id`, `x-correlation-id`, `cf-ray`,
+`x-amzn-requestid`, `x-amz-request-id`, `x-amzn-errortype`). Credential-like
+names, including authorization, cookies, secrets and names ending in token/key,
+are excluded even when they also match a diagnostic family. `otherHeaderNames`
+lists all remaining names without their values, so unknown proprietary fields
+can be discovered without dumping their contents.
+
+Names are lowercase; repeated diagnostic fields retain all values in arrays.
+Values are JSON-escaped and are not subject to the body preview's 500-byte cap;
+non-UTF-8 bytes use replacement characters in the diagnostic copy. The record
+is emitted before header validation and body reading, including when either
+subsequently fails. Returned headers/body, retry behavior and existing HTTP
+logging are unchanged. The partial-redaction limitation above still applies.
+
+Relevant specifications and provider conventions:
+
+- [RFC 6585 section 4](https://www.rfc-editor.org/rfc/rfc6585.html#section-4)
+  permits optional `Retry-After` on 429;
+  [RFC 9110 section 10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3)
+  defines its delay-seconds and HTTP-date forms.
+- [IETF draft-11](https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-11)
+  proposes `RateLimit` / `RateLimit-Policy` and documents deployed
+  `X-RateLimit-*` / `X-Rate-Limit-*` variants. It is a draft, not a final RFC.
+- [Anthropic API headers](https://platform.claude.com/docs/en/api/rate-limits#response-headers)
+  include `anthropic-ratelimit-*` and `anthropic-priority-*`; these API docs do
+  not guarantee the same fields on subscription OAuth usage endpoints.
+- [Azure](https://learn.microsoft.com/en-us/rest/api/cosmos-db/common-cosmosdb-rest-response-headers)
+  uses `x-ms-retry-after-ms`. The
+  [Anthropic SDK](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/_base_client.py)
+  also recognizes `retry-after-ms` and `x-should-retry`.
+
 ## SQLite
 
 Generic `host.sqlite.query` and `exec` use bundled rusqlite; no external sqlite3

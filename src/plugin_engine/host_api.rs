@@ -1151,6 +1151,69 @@ fn inject_env<'js>(ctx: &Ctx<'js>, host: &Object<'js>, _plugin_id: &str) -> rqui
     Ok(())
 }
 
+fn is_rate_limit_diagnostic_header(name: &str) -> bool {
+    // Token quotas are diagnostic; credential-bearing variants must remain name-only.
+    if name.split(['-', '_']).any(|part| {
+        matches!(
+            part,
+            "auth"
+                | "authorization"
+                | "authenticate"
+                | "authentication"
+                | "cookie"
+                | "cookies"
+                | "secret"
+                | "signature"
+                | "password"
+                | "bearer"
+                | "apikey"
+                | "credential"
+                | "credentials"
+        )
+    }) || ["-token", "_token", "-key", "_key"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+    {
+        return false;
+    }
+    let compact = name.replace(['-', '_'], "");
+    ["ratelimit", "retryafter", "throttl", "quota", "backoff"]
+        .iter()
+        .any(|family| compact.contains(family))
+        || name.starts_with("anthropic-priority-")
+        || matches!(
+            name,
+            "date"
+                | "request-id"
+                | "x-request-id"
+                | "x-correlation-id"
+                | "cf-ray"
+                | "x-amzn-requestid"
+                | "x-amz-request-id"
+                | "x-amzn-errortype"
+                | "x-should-retry"
+        )
+}
+
+fn rate_limit_response_headers(headers: &reqwest::header::HeaderMap) -> serde_json::Value {
+    let mut selected = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    let mut other = std::collections::BTreeSet::new();
+    for (name, value) in headers {
+        let name = name.as_str();
+        if is_rate_limit_diagnostic_header(name) {
+            selected
+                .entry(name)
+                .or_default()
+                .push(redact_log_message(&String::from_utf8_lossy(
+                    value.as_bytes(),
+                )));
+        } else {
+            other.insert(name);
+        }
+    }
+    serde_json::json!({"headers": selected, "otherHeaderNames": other})
+}
+
 fn inject_http<'js>(ctx: &Ctx<'js>, host: &Object<'js>, plugin_id: &str) -> rquickjs::Result<()> {
     let http_obj = Object::new(ctx.clone())?;
     let pid = plugin_id.to_string();
@@ -1234,6 +1297,15 @@ fn inject_http<'js>(ctx: &Ctx<'js>, host: &Object<'js>, plugin_id: &str) -> rqui
                 })?;
 
                 let status = response.status().as_u16();
+                if status == 429 {
+                    log::warn!(
+                        "[plugin:{}] HTTP {} {} rate-limit response (429): {}",
+                        pid,
+                        method_str,
+                        redacted_url,
+                        rate_limit_response_headers(response.headers())
+                    );
+                }
                 let mut resp_headers = std::collections::HashMap::new();
                 for (key, value) in response.headers().iter() {
                     let header_value = value.to_str().map_err(|e| {
