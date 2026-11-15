@@ -3,6 +3,7 @@ mod auth_file_lock;
 mod chromium_cookies;
 mod claustrum_host;
 mod cursor_remote;
+pub mod executor;
 mod fireworks;
 pub mod host_api;
 pub mod manifest;

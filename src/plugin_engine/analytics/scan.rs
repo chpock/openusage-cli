@@ -201,10 +201,11 @@ impl ScanContext<'_> {
 
 pub(super) fn observe(kind: &'static str, path: &Path) {
     #[cfg(test)]
-    EVENTS.with(|events| events.borrow_mut().push((kind, path.to_path_buf())));
+    EVENTS.lock().unwrap().push((kind, path.to_path_buf()));
     #[cfg(not(test))]
     let _ = (kind, path);
 }
 
+// Scanner observations must cross the persistent executor's owner-thread boundary in tests.
 #[cfg(test)]
-thread_local! { pub(super) static EVENTS: std::cell::RefCell<Vec<(&'static str, PathBuf)>> = const { std::cell::RefCell::new(Vec::new()) }; }
+pub(super) static EVENTS: Mutex<Vec<(&'static str, PathBuf)>> = Mutex::new(Vec::new());

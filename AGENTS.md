@@ -45,7 +45,7 @@
   5) tests for defaults and CLI-over-config precedence.
 - Keep `default_config_template()` valid YAML and synchronized with `AppConfig`.
 - Do not introduce config-only knobs for behavior already controlled by runtime CLI.
-- Practical defaults: host `127.0.0.1`, port `0` (random), refresh interval `300s`.
+- Practical defaults: host `127.0.0.1`, port `0` (random), refresh interval `180s`.
 - `run-daemon` spawns background child (`--daemon-child`) and exits parent; preserve this flow when changing startup.
 - If no plugins are discovered/enabled, startup must fail early with explicit error.
 

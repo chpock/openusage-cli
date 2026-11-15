@@ -36,6 +36,15 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
         fs::copy(source, paths.overrides.join(format!("{id}.js"))).unwrap();
     }
     let observation = paths.root.join("observed.json");
+    fs::write(
+        &observation,
+        json!({
+            "requests":[],"writes":[],"subscriptions":[],"localUsage":[],"locks":[],
+            "violations":[],"vaultDiscovery":0,"vaultReads":[],"vaultReports":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
     let harness = format!(
         r#";(function () {{
             var ctx = globalThis.__openusage_ctx;
@@ -43,7 +52,6 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
             var authPath = options.authPath || '~/.local/share/opencode/auth.json';
             var providerKey = options.providerKey || 'anthropic';
             var prefix = options.prefix || 'oc';
-            var observed = {{requests: [], writes: [], subscriptions: [], localUsage: [], locks: [], violations: [], vaultDiscovery: 0, vaultReads: [], vaultReports: []}};
             var write = ctx.host.fs.writeText;
             var read = ctx.host.fs.readText;
             var subscribe = ctx.host.fs.subscribeFile;
@@ -61,37 +69,43 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                 }}
                 return withLock(file, operation);
             }};
-            function persist() {{ write(path, JSON.stringify(observed)); }}
+            function readObserved() {{ return JSON.parse(read(path)); }}
+            function record(field, event) {{
+                var observed = readObserved();
+                if (field === 'vaultDiscovery') observed.vaultDiscovery++;
+                else observed[field].push(event);
+                write(path, JSON.stringify(observed));
+            }}
             if (options.claustrum) {{
                 var vault = options.claustrum;
                 ctx.host.claustrum = {{
                     discoverAccounts: function () {{
-                        observed.vaultDiscovery++; persist();
+                        record('vaultDiscovery');
                         ctx.host.fs.subscribeFile(vaultTokenPath);
                         if (vault.discoveryError) throw new Error(vault.discoveryError);
                         return JSON.stringify(vault.accounts || []);
                     }},
                     getCredential: function (id) {{
-                        observed.vaultReads.push(id); persist();
+                        record('vaultReads', id);
                         if (vault.readErrors && vault.readErrors[id]) throw new Error(vault.readErrors[id]);
                         var credential = Object.assign({{}}, vault.credentials[id]);
-                        if (options.retryVault && observed.vaultReports.some(function(report) {{ return report.id === id; }})) {{
+                        if (options.retryVault && readObserved().vaultReports.some(function(report) {{ return report.id === id; }})) {{
                             credential.accessToken += '-renewed';
                             credential.recordVersion += 1;
                         }}
                         return JSON.stringify(credential);
                     }},
                     reportAuthFailure: function (id, version, status) {{
-                        observed.vaultReports.push({{id:id,version:version,status:status}}); persist();
+                        record('vaultReports', {{id:id,version:version,status:status}});
                     }}
                 }};
             }}
             ctx.host.fs.subscribeFile = function (file) {{
-                observed.subscriptions.push(file); persist();
+                record('subscriptions', file);
                 return subscribe(file);
             }};
             ctx.host.fs.writeText = function (file, text) {{
-                observed.writes.push({{path:file, text:text}}); persist();
+                record('writes', {{path:file, text:text}});
                 if (options.writeFailure && file === authPath) throw new Error('fixture write failure');
                 return write(file, text);
             }};
@@ -100,18 +114,18 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
             ctx.host.keychain.readGenericPassword = function () {{ return null; }};
             ctx.host.keychain.readGenericPasswordForCurrentUser = function () {{ return null; }};
             ctx.host.keychain.writeGenericPassword = function () {{
-                observed.violations.push('keychain write'); persist();
+                record('violations', 'keychain write');
                 throw new Error('unexpected keychain write');
             }};
             ctx.host.ccusage.query = function (opts) {{
-                observed.localUsage.push(opts); persist();
+                record('localUsage', opts);
                 return {{status:'ok', data:{{daily:[{{date:new Date().toISOString().slice(0,10), totalTokens:100, totalCost:1}}]}}}};
             }};
             ctx.host.http.request = function (request) {{
-                observed.requests.push(request); persist();
+                record('requests', request);
                 var url = request.url;
                 if (url === 'https://platform.claude.com/v1/oauth/token' || url === 'https://auth.openai.com/oauth/token') {{
-                    observed.locks.push({{path:authPath, held:ctx.host.fs.exists(authPath + '.lock')}}); persist();
+                    record('locks', {{path:authPath, held:ctx.host.fs.exists(authPath + '.lock')}});
                     if (options.changeDuringRefresh) {{
                         var doc = JSON.parse(read(authPath));
                         doc.concurrentSibling = {{key:'preserve-latest'}};
@@ -167,10 +181,9 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                 if (url === 'https://api.github.com/copilot_internal/user') {{
                     return {{status:200, headers:{{}}, bodyText:JSON.stringify({{copilot_plan:'pro',quota_reset_date:'2099-01-15T00:00:00Z',quota_snapshots:{{premium_interactions:{{entitlement:100,remaining:100-used,percent_remaining:100-used}}}}}})}};
                 }}
-                observed.violations.push(request); persist();
+                record('violations', request);
                 throw new Error('unexpected HTTP fixture request');
             }};
-            persist();
         }})();
         "#,
         options = options,

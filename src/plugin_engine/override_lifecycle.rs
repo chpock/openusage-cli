@@ -19,7 +19,7 @@
 /// Everything here is `pub(super)`—visible within `plugin_engine` but not
 /// exposed publicly. No discovery, probing, or host injection belongs here.
 use crate::plugin_engine::{override_api, script_patch};
-use rquickjs::{Ctx, Error, Value};
+use rquickjs::{Ctx, Value};
 
 /// Stages that can fail during the override lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,6 +38,14 @@ pub enum LifecycleStage {
     OverrideEval,
     /// Validation and installation of the declarative function override manifest.
     OverrideManifest,
+    /// Discovery invocation failure.
+    Discovery,
+    /// Account-local discovery hydration failure.
+    AccountHydration,
+    /// Probe invocation failure.
+    Probe,
+    /// A queued JavaScript job failed after its target Promise settled.
+    ReadyJob,
     /// Execution script evaluation failure (after lifecycle).
     Execution,
     /// Successful execution that returned non-string or bad JSON.
@@ -58,6 +66,10 @@ impl std::fmt::Display for LifecycleStage {
             LifecycleStage::OverrideBootstrap => write!(f, "override_bootstrap"),
             LifecycleStage::OverrideEval => write!(f, "override_eval"),
             LifecycleStage::OverrideManifest => write!(f, "override_manifest"),
+            LifecycleStage::Discovery => write!(f, "discovery"),
+            LifecycleStage::AccountHydration => write!(f, "account_hydration"),
+            LifecycleStage::Probe => write!(f, "probe"),
+            LifecycleStage::ReadyJob => write!(f, "ready_job"),
             LifecycleStage::Execution => write!(f, "execution"),
             LifecycleStage::ResultDecode => write!(f, "result_decode"),
             LifecycleStage::Runtime => write!(f, "runtime"),
@@ -207,13 +219,15 @@ pub fn extract_js_error(ctx: &Ctx<'_>, stage: LifecycleStage) -> JsError {
 
 /// Resolve a JS value that may be a sync value or a Promise.
 ///
-/// Handles four cases:
+/// Handles synchronous values and Promise outcomes:
 /// - **Sync value**: returned as-is.
 /// - **Fulfilled Promise**: returns the resolved value.
 /// - **Rejected Promise**: extracts `JsError` from the context's caught exception
 ///   (preserving `error_name` and `stack` from Error objects, and handling thrown strings).
 /// - **Unresolved Promise (WouldBlock)**: returns a `JsError` with
 ///   `"returned unresolved promise"` message.
+/// - **Ready-job exception while waiting**: fails immediately without executing
+///   the remaining abandoned jobs.
 ///
 /// This is the single canonical path for Promise resolution across the entire
 /// codebase — production probe resolution and test runner assertion evaluation
@@ -228,10 +242,19 @@ pub fn resolve_sync_or_promise<'js>(
         let promise = value
             .into_promise()
             .ok_or_else(|| JsError::new(stage, "returned invalid promise"))?;
-        match promise.finish::<Value>() {
-            Ok(val) => Ok(val),
-            Err(Error::WouldBlock) => Err(JsError::new(stage, "returned unresolved promise")),
-            Err(_) => Err(extract_js_error(ctx, stage)),
+        loop {
+            if let Some(result) = promise.result::<Value>() {
+                return result.map_err(|_| extract_js_error(ctx, stage));
+            }
+            if !ctx.execute_pending_job() {
+                return Err(JsError::new(stage, "returned unresolved promise"));
+            }
+            // The context API reports progress even when a job throws.
+            if ctx.has_exception() {
+                let mut error = extract_js_error(ctx, stage);
+                error.message = format!("ready job failed: {}", error.message);
+                return Err(error);
+            }
         }
     } else {
         Ok(value)
@@ -332,7 +355,7 @@ pub fn run_lifecycle(
 ///
 /// | Field    | Allowed values               |
 /// |----------|------------------------------|
-/// | `target` | `"discoverAccounts"`         |
+/// | `target` | `"discoverAccounts"` or `"prepareAccount"` |
 /// | `mode`   | `"replace"`                  |
 /// | `with`   | any callable global function |
 ///
@@ -347,9 +370,9 @@ pub fn run_lifecycle(
 ///
 /// # Delegation
 ///
-/// Each valid entry calls `__openusage_override.replaceDiscoverAccounts(withFn)`,
-/// which is the same codepath used by the direct imperative API — overriding
-/// `plugin.discoverAccounts` to call `withFn(ctx, originalDiscoverAccounts)`.
+/// Each valid entry uses the corresponding imperative replacement helper.
+/// Discovery calls `withFn(ctx, originalDiscoverAccounts)`; preparation calls
+/// `withFn(ctx, descriptor)` without exposing or copying private source state.
 pub fn apply_function_overrides(ctx: &Ctx<'_>) -> Result<(), JsError> {
     let globals = ctx.globals();
 
@@ -400,7 +423,7 @@ pub fn apply_function_overrides(ctx: &Ctx<'_>) -> Result<(), JsError> {
             )
         })?;
 
-        // --- Validate `target` field (whitelist: only "discoverAccounts") ---
+        // --- Validate the public function target whitelist ---
         let target: String = entry_obj.get("target").map_err(|_| {
             JsError::new(
                 LifecycleStage::OverrideManifest,
@@ -408,11 +431,11 @@ pub fn apply_function_overrides(ctx: &Ctx<'_>) -> Result<(), JsError> {
             )
         })?;
 
-        if target != "discoverAccounts" {
+        if target != "discoverAccounts" && target != "prepareAccount" {
             return Err(JsError::new(
                 LifecycleStage::OverrideManifest,
                 format!(
-                    "functions[{}].target '{}' is not allowed (only 'discoverAccounts')",
+                    "functions[{}].target '{}' is not allowed (only 'discoverAccounts' or 'prepareAccount')",
                     i, target
                 ),
             ));
@@ -479,8 +502,11 @@ pub fn apply_function_overrides(ctx: &Ctx<'_>) -> Result<(), JsError> {
             )
         })?;
 
-        // --- Install via existing replaceDiscoverAccounts mechanism ---
-        override_api::install_discover_accounts_override(ctx, with_fn)?;
+        match target.as_str() {
+            "discoverAccounts" => override_api::install_discover_accounts_override(ctx, with_fn)?,
+            "prepareAccount" => override_api::install_prepare_account_override(ctx, with_fn)?,
+            _ => unreachable!("target validated above"),
+        }
     }
 
     Ok(())
@@ -603,6 +629,69 @@ mod tests {
                 "expected unresolved promise message, got: {}",
                 err.message
             );
+        });
+    }
+
+    #[test]
+    fn resolve_pending_promise_reports_job_errors_before_later_jobs_can_hide_them() {
+        for (thrown, expected) in [
+            (
+                "new Error('synthetic ready job failure')",
+                "synthetic ready job failure",
+            ),
+            ("undefined", "unknown error"),
+            ("null", "unknown error"),
+            ("false", "unknown error"),
+            ("0", "unknown error"),
+        ] {
+            let runtime = Runtime::new().expect("runtime");
+            let context = Context::full(&runtime).expect("context");
+            context.with(|ctx| {
+                let script = r#"
+                    globalThis.laterJobExecuted = false;
+                    new Promise(function (resolve) {
+                        queueMicrotask(function () { throw __THROWN__; });
+                        queueMicrotask(function () {
+                            globalThis.laterJobExecuted = true;
+                            try { throw new Error('handled later error'); } catch (_) {}
+                            resolve(7);
+                        });
+                    });
+                "#
+                .replace("__THROWN__", thrown);
+                let value: Value = ctx.eval(script).expect("enqueue promise jobs");
+                let error = resolve_sync_or_promise(&ctx, value, LifecycleStage::Execution)
+                    .expect_err("an uncaught ready-job error cannot become a successful result");
+                assert_eq!(error.stage, LifecycleStage::Execution);
+                assert!(error.message.contains(expected), "{thrown}: {error:?}");
+                assert!(
+                    !ctx.eval::<bool, _>("laterJobExecuted").unwrap(),
+                    "abandoned work must not execute"
+                );
+                assert!(!ctx.has_exception(), "the reported exception is consumed");
+            });
+        }
+    }
+
+    #[test]
+    fn resolve_pending_promise_preserves_normal_fulfillment_and_rejection() {
+        let runtime = Runtime::new().expect("runtime");
+        let context = Context::full(&runtime).expect("context");
+        context.with(|ctx| {
+            let value: Value = ctx
+                .eval("Promise.resolve().then(() => 'settled later')")
+                .unwrap();
+            let value = resolve_sync_or_promise(&ctx, value, LifecycleStage::Probe).unwrap();
+            assert_eq!(
+                value.as_string().unwrap().to_string().unwrap(),
+                "settled later"
+            );
+            let value: Value = ctx
+                .eval("Promise.resolve().then(() => { throw new Error('rejected later'); })")
+                .unwrap();
+            let error = resolve_sync_or_promise(&ctx, value, LifecycleStage::Probe).unwrap_err();
+            assert_eq!(error.message, "rejected later");
+            assert!(!ctx.has_exception());
         });
     }
 

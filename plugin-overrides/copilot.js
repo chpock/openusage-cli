@@ -11,7 +11,8 @@ globalThis.__openusage_ast_patch = {
 
 globalThis.__openusage_function_overrides = {
   functions: [
-    { target: "discoverAccounts", with: "patchDiscoverAccounts", mode: "replace" }
+    { target: "discoverAccounts", with: "patchDiscoverAccounts", mode: "replace" },
+    { target: "prepareAccount", with: "patchPrepareAccount", mode: "replace" }
   ]
 };
 
@@ -75,6 +76,112 @@ var OPENCODE_SOURCES = [
   }
 ];
 
+function nativePreparationRef(id) {
+  return "native:" + JSON.stringify(id);
+}
+
+function tagNativeDescriptor(descriptor) {
+  if (!isPlainObject(descriptor)) return descriptor;
+  var tagged = Object.assign({}, descriptor);
+  if (tagged.origin === undefined || tagged.origin === null) tagged.origin = "native";
+  if (tagged.origin === "native") tagged.preparationRef = nativePreparationRef(tagged.id);
+  return tagged;
+}
+
+function opencodeLegacyPreparationRef(sourceIndex) {
+  return "opencode:" + String(sourceIndex) + ":legacy";
+}
+
+function opencodeAccountPreparationRef(sourceIndex, accountId) {
+  return "opencode:" + String(sourceIndex) + ":account:" + JSON.stringify(accountId);
+}
+
+function opencodeSourceErrorPreparationRef(sourceIndex) {
+  return "opencode:" + String(sourceIndex) + ":source-error";
+}
+
+function selectedReadJsonFile(ctx, path, missingState, kindLabel, emptyWhitespace) {
+  var fs = ctx && ctx.host && ctx.host.fs;
+  if (!fs || typeof fs.readText !== "function") return { kind: "error", error: "Filesystem API unavailable" };
+  var fileExists;
+  try {
+    fileExists = typeof fs.exists === "function" ? fs.exists(path) : null;
+  } catch (error) {
+    return { kind: "error", error: "Failed to check " + kindLabel + " file: " + String(error) };
+  }
+  if (fileExists === false) return { kind: missingState };
+  var text;
+  try {
+    text = fs.readText(path);
+  } catch (error) {
+    if (fileExists === null && String(error).toLowerCase().indexOf("file not found") !== -1) return { kind: missingState };
+    return { kind: "error", error: "Failed to read " + kindLabel + " file: " + String(error) };
+  }
+  if (!isNonEmptyString(text) || (emptyWhitespace && !text.trim())) return { kind: "empty" };
+  var doc = parseJsonLoose(text);
+  if (!isPlainObject(doc)) return { kind: "error", error: "Invalid " + kindLabel + " file" };
+  return { kind: "value", doc: doc };
+}
+
+function selectedReadAuthToken(ctx, authPath) {
+  var authResult = selectedReadJsonFile(ctx, authPath, "missing", "auth");
+  if (authResult.kind !== "value") {
+    if (authResult.kind === "missing" || authResult.kind === "empty") return { error: "Invalid github-copilot credentials" };
+    return { error: authResult.error };
+  }
+  var copilot = authResult.doc[COPILOT_PROVIDER_KEY];
+  if (copilot === undefined) return { error: "Invalid github-copilot credentials" };
+  return parseCopilotCredential(copilot);
+}
+
+function validateSelectedAccountsEntries(entries) {
+  var activeCount = 0;
+  var seenAccountIds = {};
+  for (var index = 0; index < entries.length; index++) {
+    var entry = entries[index];
+    if (!isPlainObject(entry)) continue;
+    if (entry.isActive === true) activeCount++;
+    var accountId = isNonEmptyString(entry.accountId) ? entry.accountId.trim() : "";
+    if (!accountId) continue;
+    if (seenAccountIds[accountId]) return "Accounts configuration error: duplicate account name '" + accountId + "'. Each accountId must be unique.";
+    seenAccountIds[accountId] = true;
+  }
+  if (activeCount === 0) return "Accounts configuration error: no active account selected. Mark exactly one account with isActive=true.";
+  if (activeCount > 1) return "Accounts configuration error: multiple active accounts selected (" + activeCount + "). Mark exactly one account with isActive=true.";
+  return null;
+}
+
+function readSelectedAccountsEntry(ctx, path, accountId) {
+  var result = selectedReadJsonFile(ctx, path, "missing", "accounts");
+  if (result.kind !== "value") return null;
+  var entries = result.doc[COPILOT_PROVIDER_KEY];
+  if (!Array.isArray(entries) || validateSelectedAccountsEntries(entries)) return null;
+  var selected = null;
+  for (var index = 0; index < entries.length; index++) {
+    var entry = entries[index];
+    if (isPlainObject(entry) && isNonEmptyString(entry.accountId) && entry.accountId.trim() === accountId) {
+      if (selected !== null) return null;
+      selected = entry;
+    }
+  }
+  return selected;
+}
+
+function preparedRouteDescriptor(id, name, stableSubjectKey, origin, preparationRef, isActive) {
+  var descriptor = {
+    id: id, origin: origin, isActive: isActive, name: name,
+    sourceRef: origin + "-auth:" + id, preparationRef: preparationRef
+  };
+  if (stableSubjectKey && typeof stableSubjectKey === "string") descriptor.stableSubjectKey = stableSubjectKey;
+  return descriptor;
+}
+
+function validateRouteDescriptor(descriptor, id, origin, stableSubjectKey, preparationRef) {
+  return descriptor.id === id && descriptor.origin === origin &&
+    descriptor.sourceRef === origin + "-auth:" + id &&
+    descriptor.stableSubjectKey === stableSubjectKey && descriptor.preparationRef === preparationRef;
+}
+
 function discoverAccounts(ctx, originalDiscoverAccounts) {
   var keys = Object.keys(ROUTE_REGISTRY);
   for (var i = 0; i < keys.length; i++) {
@@ -88,13 +195,15 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
       var origAccounts = originalDiscoverAccounts(ctx);
       if (Array.isArray(origAccounts)) {
         for (var oi = 0; oi < origAccounts.length; oi++) {
-          accounts.push(origAccounts[oi]);
+          accounts.push(tagNativeDescriptor(origAccounts[oi]));
         }
       }
     } catch (_) {}
   } else {
     accounts.push({
       id: "default",
+      origin: "native",
+      preparationRef: nativePreparationRef("default"),
       errorPolicy: "hide-if-other-account"
     });
   }
@@ -104,7 +213,7 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     return accounts;
   }
 
-  function buildAccountDescriptor(id, label, stableSubjectKey, origin) {
+  function buildAccountDescriptor(id, label, stableSubjectKey, origin, preparationRef) {
     origin = origin || "opencode";
     var d = {
       id: id,
@@ -113,9 +222,8 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
       name: label,
       sourceRef: origin + "-auth:" + id
     };
-    if (stableSubjectKey && typeof stableSubjectKey === "string") {
-      d.stableSubjectKey = stableSubjectKey;
-    }
+    if (stableSubjectKey && typeof stableSubjectKey === "string") d.stableSubjectKey = stableSubjectKey;
+    if (preparationRef !== undefined) d.preparationRef = preparationRef;
     return d;
   }
 
@@ -146,114 +254,26 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     return id;
   }
 
-  function pushErrorRoute(routeId, path, message, label) {
+  function pushErrorRoute(routeId, path, message, label, preparationRef) {
     ROUTE_REGISTRY[routeId] = {
       path: path,
       token: null,
       error: message
     };
-    accounts.push(buildAccountDescriptor(routeId, label || routeId));
+    accounts.push(buildAccountDescriptor(routeId, label || routeId, undefined, "opencode", preparationRef));
     logWarn(ctx, "copilot override: " + message + " (path: " + path + ", account: " + routeId + ")");
   }
 
-  function readJsonFile(path, missingState, kindLabel, emptyWhitespace) {
-    var fileExists;
-    try {
-      if (typeof fs.exists === "function") {
-        fileExists = fs.exists(path);
-      } else {
-        fileExists = null;
-      }
-    } catch (e) {
-      return { kind: "error", error: "Failed to check " + kindLabel + " file: " + String(e) };
-    }
-
-    if (fileExists === false) {
-      return { kind: missingState };
-    }
-
-    var text;
-    try {
-      text = fs.readText(path);
-    } catch (e) {
-      if (fileExists === null && String(e).toLowerCase().indexOf("file not found") !== -1) {
-        return { kind: missingState };
-      }
-      return { kind: "error", error: "Failed to read " + kindLabel + " file: " + String(e) };
-    }
-
-    if (!isNonEmptyString(text) || (emptyWhitespace && !text.trim())) {
-      return { kind: "empty" };
-    }
-
-    var doc = parseJsonLoose(text);
-    if (!isPlainObject(doc)) {
-      return { kind: "error", error: "Invalid " + kindLabel + " file" };
-    }
-
-    return { kind: "value", doc: doc };
-  }
-
-  function readAuthToken(authPath) {
-    var authResult = readJsonFile(authPath, "missing", "auth");
-    if (authResult.kind !== "value") {
-      if (authResult.kind === "missing" || authResult.kind === "empty") {
-        return { error: "Invalid github-copilot credentials" };
-      }
-      return { error: authResult.error };
-    }
-
-    var copilot = authResult.doc[COPILOT_PROVIDER_KEY];
-    if (copilot === undefined) {
-      return { error: "Invalid github-copilot credentials" };
-    }
-
-    return parseCopilotCredential(copilot);
-  }
-
-  function validateAccountsEntries(entries) {
-    var activeCount = 0;
-    var seenAccountIds = {};
-
-    for (var vi = 0; vi < entries.length; vi++) {
-      var entry = entries[vi];
-      if (!isPlainObject(entry)) {
-        continue;
-      }
-
-      if (entry.isActive === true) {
-        activeCount += 1;
-      }
-
-      var aid = isNonEmptyString(entry.accountId) ? entry.accountId.trim() : "";
-      if (!aid) {
-        continue;
-      }
-      if (seenAccountIds[aid]) {
-        return "Accounts configuration error: duplicate account name '" + aid + "'. Each accountId must be unique.";
-      }
-      seenAccountIds[aid] = true;
-    }
-
-    if (activeCount === 0) {
-      return "Accounts configuration error: no active account selected. Mark exactly one account with isActive=true.";
-    }
-    if (activeCount > 1) {
-      return "Accounts configuration error: multiple active accounts selected (" + activeCount + "). Mark exactly one account with isActive=true.";
-    }
-
-    return null;
-  }
 
   function discoverLegacyAuthRoute(source, sourceIndex) {
     var authPath = source.authPath;
-    var authResult = readJsonFile(authPath, "missing", "auth");
+    var authResult = selectedReadJsonFile(ctx, authPath, "missing", "auth");
     if (authResult.kind === "missing" || authResult.kind === "empty") {
       return;
     }
     if (authResult.kind === "error") {
       var readErrorId = reserveRouteId("opencode-" + sourceIndex);
-      pushErrorRoute(readErrorId, authPath, authResult.error, readErrorId);
+      pushErrorRoute(readErrorId, authPath, authResult.error, readErrorId, opencodeLegacyPreparationRef(sourceIndex));
       return;
     }
 
@@ -265,7 +285,7 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     var parsed = parseCopilotCredential(copilot);
     var routeId = reserveRouteId("opencode-" + sourceIndex);
     if (parsed.error) {
-      pushErrorRoute(routeId, authPath, parsed.error, routeId);
+      pushErrorRoute(routeId, authPath, parsed.error, routeId, opencodeLegacyPreparationRef(sourceIndex));
       return;
     }
 
@@ -276,11 +296,11 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
       readSource: "auth"
     };
 
-    accounts.push(buildAccountDescriptor(routeId, "OpenCode " + (accounts.length + 1), routeId));
+    accounts.push(buildAccountDescriptor(routeId, "OpenCode " + (accounts.length + 1), routeId, "opencode", opencodeLegacyPreparationRef(sourceIndex)));
   }
 
   function readAccountsEntryData(path, providerKey, index) {
-    var docResult = readJsonFile(path, "missing", "accounts");
+    var docResult = selectedReadJsonFile(ctx, path, "missing", "accounts");
     if (docResult.kind !== "value") return null;
     var providerEntries = docResult.doc[providerKey];
     if (!Array.isArray(providerEntries)) return null;
@@ -295,7 +315,7 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     var authPath = source.authPath;
     var accountsPath = source.accountsPath;
 
-    var accountsResult = readJsonFile(accountsPath, "missing", "accounts");
+    var accountsResult = selectedReadJsonFile(ctx, accountsPath, "missing", "accounts");
 
     if (accountsResult.kind === "missing" || accountsResult.kind === "empty") {
       discoverLegacyAuthRoute(source, si);
@@ -304,7 +324,7 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
 
     if (accountsResult.kind === "error") {
       var parseErrorId = nextRouteId();
-      pushErrorRoute(parseErrorId, accountsPath, accountsResult.error, parseErrorId);
+      pushErrorRoute(parseErrorId, accountsPath, accountsResult.error, parseErrorId, opencodeSourceErrorPreparationRef(si));
       continue;
     }
 
@@ -320,15 +340,16 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
         badProviderId,
         accountsPath,
         "Accounts configuration error: '" + COPILOT_PROVIDER_KEY + "' must be a list of account entries.",
-        badProviderId
+        badProviderId,
+        opencodeSourceErrorPreparationRef(si)
       );
       continue;
     }
 
-    var accountsValidationError = validateAccountsEntries(providerEntries);
+    var accountsValidationError = validateSelectedAccountsEntries(providerEntries);
     if (accountsValidationError) {
       var validationErrorId = reserveRouteId("opencode-" + si);
-      pushErrorRoute(validationErrorId, accountsPath, accountsValidationError, validationErrorId);
+      pushErrorRoute(validationErrorId, accountsPath, accountsValidationError, validationErrorId, opencodeSourceErrorPreparationRef(si));
       continue;
     }
 
@@ -353,13 +374,13 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
       var isActive = entry.isActive === true;
       var parsed;
       if (isActive) {
-        parsed = readAuthToken(authPath);
+        parsed = selectedReadAuthToken(ctx, authPath);
       } else {
         parsed = parseCopilotCredential(entry.data);
       }
 
       if (!parsed || parsed.error) {
-        pushErrorRoute(routeId, isActive ? authPath : accountsPath, (parsed && parsed.error) || "Invalid github-copilot credentials", declaredAccountId);
+        pushErrorRoute(routeId, isActive ? authPath : accountsPath, (parsed && parsed.error) || "Invalid github-copilot credentials", declaredAccountId, opencodeAccountPreparationRef(si, declaredAccountId));
         continue;
       }
 
@@ -367,13 +388,14 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
         path: authPath,
         authPath: authPath,
         accountsPath: accountsPath,
+        accountId: declaredAccountId,
         token: parsed.token,
         error: null,
         readSource: isActive ? "auth" : "accounts",
         accountsIndex: ai
       };
 
-      accounts.push(buildAccountDescriptor(routeId, declaredAccountId, declaredAccountId));
+      accounts.push(buildAccountDescriptor(routeId, declaredAccountId, declaredAccountId, "opencode", opencodeAccountPreparationRef(si, declaredAccountId)));
       accounts[accounts.length - 1].isActive = isActive;
     }
   }
@@ -381,7 +403,7 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
   var piResult;
   try {
     piResult = fs.exists(PI_AUTH_PATH) ? fs.withAuthFileLock(PI_AUTH_PATH, function () {
-      return readJsonFile(PI_AUTH_PATH, "missing", "Pi auth", true);
+      return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
     }) : { kind: "missing" };
   } catch (_) {
     piResult = { kind: "error" };
@@ -407,9 +429,160 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
       }
     }
     ROUTE_REGISTRY[piId] = route;
-    accounts.push(buildAccountDescriptor(piId, "Pi", piId, "pi"));
+    accounts.push(buildAccountDescriptor(piId, "Pi", piId, "pi", "pi:" + COPILOT_PROVIDER_KEY));
   }
   return accounts;
+}
+
+function patchPrepareAccount(ctx, descriptor) {
+  if (!isPlainObject(descriptor) || !isNonEmptyString(descriptor.id)) {
+    throw "Invalid account preparation descriptor.";
+  }
+  var id = descriptor.id;
+  delete ROUTE_REGISTRY[id];
+
+  if (descriptor.origin === "native" && id === "default" &&
+      descriptor.preparationRef === nativePreparationRef(id)) {
+    return Object.assign({}, descriptor);
+  }
+
+  var preparationRef = descriptor.preparationRef;
+  if (!isNonEmptyString(preparationRef)) {
+    if (descriptor.origin === "opencode") throw "Invalid account entry in the OpenCode accounts configuration.";
+    throw "Account has no valid preparation selector.";
+  }
+
+  for (var sourceErrorIndex = 0; sourceErrorIndex < OPENCODE_SOURCES.length; sourceErrorIndex++) {
+    if (preparationRef !== opencodeSourceErrorPreparationRef(sourceErrorIndex)) continue;
+    if (descriptor.origin !== "opencode" || descriptor.sourceRef !== "opencode-auth:" + id) {
+      throw "OpenCode account routing metadata changed.";
+    }
+    var sourceErrorResult = selectedReadJsonFile(ctx, OPENCODE_SOURCES[sourceErrorIndex].accountsPath, "missing", "accounts");
+    if (sourceErrorResult.kind === "error") throw sourceErrorResult.error;
+    if (sourceErrorResult.kind === "value") {
+      var sourceErrorEntries = sourceErrorResult.doc[COPILOT_PROVIDER_KEY];
+      if (sourceErrorEntries !== undefined) {
+        if (!Array.isArray(sourceErrorEntries)) {
+          throw "Accounts configuration error: '" + COPILOT_PROVIDER_KEY + "' must be a list of account entries.";
+        }
+        var currentValidationError = validateSelectedAccountsEntries(sourceErrorEntries);
+        if (currentValidationError) throw currentValidationError;
+      }
+    }
+    throw "OpenCode account source error changed.";
+  }
+
+  for (var sourceIndex = 0; sourceIndex < OPENCODE_SOURCES.length; sourceIndex++) {
+    var source = OPENCODE_SOURCES[sourceIndex];
+    if (preparationRef === opencodeLegacyPreparationRef(sourceIndex)) {
+      if (descriptor.origin !== "opencode" || descriptor.sourceRef !== "opencode-auth:" + id) {
+        throw "OpenCode account routing metadata changed.";
+      }
+      var accountsResult = selectedReadJsonFile(ctx, source.accountsPath, "missing", "accounts");
+      if (accountsResult.kind === "error") throw accountsResult.error;
+      if (accountsResult.kind === "value" && accountsResult.doc[COPILOT_PROVIDER_KEY] !== undefined) {
+        throw "OpenCode legacy account source changed.";
+      }
+      var legacy = selectedReadAuthToken(ctx, source.authPath);
+      if (legacy.error) throw legacy.error;
+      if (!validateRouteDescriptor(descriptor, id, "opencode", id, preparationRef)) {
+        throw "OpenCode account identity changed.";
+      }
+      ROUTE_REGISTRY[id] = {
+        path: source.authPath,
+        token: legacy.token,
+        error: null,
+        readSource: "auth"
+      };
+      return preparedRouteDescriptor(id, descriptor.name, id, "opencode", preparationRef, true);
+    }
+
+    var entryPrefix = "opencode:" + String(sourceIndex) + ":account:";
+    if (preparationRef.indexOf(entryPrefix) !== 0) continue;
+    var encodedAccountId = preparationRef.slice(entryPrefix.length);
+    var declaredAccountId;
+    try {
+      declaredAccountId = JSON.parse(encodedAccountId);
+    } catch (_) {
+      throw "Invalid OpenCode account selector.";
+    }
+    if (!isNonEmptyString(declaredAccountId) || declaredAccountId.trim() !== declaredAccountId ||
+        JSON.stringify(declaredAccountId) !== encodedAccountId || descriptor.origin !== "opencode" ||
+        descriptor.sourceRef !== "opencode-auth:" + id ||
+        (descriptor.stableSubjectKey != null && descriptor.stableSubjectKey !== declaredAccountId)) {
+      throw "OpenCode account routing metadata changed.";
+    }
+    var accounts = selectedReadJsonFile(ctx, source.accountsPath, "missing", "accounts");
+    if (accounts.kind !== "value") throw accounts.error || "OpenCode accounts file is missing or empty.";
+    var entries = accounts.doc[COPILOT_PROVIDER_KEY];
+    if (!Array.isArray(entries)) throw "OpenCode accounts configuration is no longer valid.";
+    var validationError = validateSelectedAccountsEntries(entries);
+    if (validationError) throw validationError;
+    var selectedEntry = null;
+    var selectedIndex = -1;
+    for (var entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+      var candidate = entries[entryIndex];
+      if (isPlainObject(candidate) && isNonEmptyString(candidate.accountId) &&
+          candidate.accountId.trim() === declaredAccountId) {
+        if (selectedEntry !== null) throw "OpenCode account identifier is ambiguous.";
+        selectedEntry = candidate;
+        selectedIndex = entryIndex;
+      }
+    }
+    if (!selectedEntry) throw "Selected OpenCode account is no longer available.";
+    var isActive = selectedEntry.isActive === true;
+    var credential = isActive
+      ? selectedReadAuthToken(ctx, source.authPath)
+      : parseCopilotCredential(selectedEntry.data);
+    if (credential.error) throw credential.error;
+    if (descriptor.stableSubjectKey !== declaredAccountId) throw "OpenCode account identity changed.";
+    ROUTE_REGISTRY[id] = {
+      path: source.authPath,
+      authPath: source.authPath,
+      accountsPath: source.accountsPath,
+      accountId: declaredAccountId,
+      token: credential.token,
+      error: null,
+      readSource: isActive ? "auth" : "accounts",
+      accountsIndex: selectedIndex
+    };
+    return preparedRouteDescriptor(id, declaredAccountId, declaredAccountId, "opencode", preparationRef, isActive);
+  }
+
+  if (preparationRef === "pi:" + COPILOT_PROVIDER_KEY) {
+    if (descriptor.origin !== "pi" || !/^pi-[0-9]+$/.test(id) ||
+        descriptor.sourceRef !== "pi-auth:" + id) {
+      throw "Pi account routing metadata changed.";
+    }
+    var piFile = ctx.host.fs.withAuthFileLock(PI_AUTH_PATH, function () {
+      return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+    });
+    if (piFile.kind !== "value" || piFile.doc[COPILOT_PROVIDER_KEY] === undefined) {
+      throw piFile.error || "Pi Copilot credentials are no longer available.";
+    }
+    var piEntry = piFile.doc[COPILOT_PROVIDER_KEY];
+    if (!isPlainObject(piEntry) || piEntry.type !== "oauth" || typeof piEntry.access !== "string" ||
+        !isNonEmptyString(piEntry.refresh) || !piEntry.refresh.trim() ||
+        typeof piEntry.expires !== "number" || !Number.isFinite(piEntry.expires) || piEntry.expires < 0) {
+      throw "Invalid Pi github-copilot OAuth credentials.";
+    }
+    if (piEntry.enterpriseUrl !== undefined && piEntry.enterpriseUrl !== "" && piEntry.enterpriseUrl !== "github.com") {
+      throw "Pi Copilot Enterprise credentials are not supported.";
+    }
+    if (!validateRouteDescriptor(descriptor, id, "pi", id, preparationRef)) {
+      throw "Pi account identity changed.";
+    }
+    ROUTE_REGISTRY[id] = {
+      path: PI_AUTH_PATH,
+      origin: "pi",
+      token: piEntry.refresh.trim(),
+      error: null,
+      readSource: "auth"
+    };
+    return preparedRouteDescriptor(id, "Pi", id, "pi", preparationRef, true);
+  }
+
+  throw "Account has no valid preparation selector.";
 }
 
 // ── AST Patch implementations (direct callbacks) ──────────────────
@@ -434,30 +607,13 @@ function patchLoadToken(originalLoadToken, ctx) {
   }
 
   if (route.readSource === "accounts") {
-    var latestData = (function () {
-      var fs = ctx && ctx.host && ctx.host.fs;
-      if (!fs || typeof fs.readText !== "function") return null;
-      var text;
-      try {
-        text = fs.readText(route.accountsPath);
-      } catch (_) {
-        return null;
-      }
-      if (!isNonEmptyString(text)) return null;
-      var doc = parseJsonLoose(text);
-      if (!isPlainObject(doc)) return null;
-      var providerEntries = doc[COPILOT_PROVIDER_KEY];
-      if (!Array.isArray(providerEntries)) return null;
-      if (route.accountsIndex < 0 || route.accountsIndex >= providerEntries.length) return null;
-      var entry = providerEntries[route.accountsIndex];
-      if (!isPlainObject(entry)) return null;
-      var parsed = parseCopilotCredential(entry.data);
-      if (parsed.error) return null;
-      return parsed.token;
-    })();
-    if (isNonEmptyString(latestData)) {
-      route.token = latestData;
+    var latestEntry = readSelectedAccountsEntry(ctx, route.accountsPath, route.accountId);
+    if (!latestEntry || latestEntry.isActive === true) {
+      throw "Selected OpenCode Copilot account is no longer available.";
     }
+    var latestCredential = parseCopilotCredential(latestEntry.data);
+    if (latestCredential.error) throw latestCredential.error;
+    route.token = latestCredential.token;
   }
 
   return { token: route.token, source: route.origin || "opencode", authPath: route.path };
@@ -471,5 +627,8 @@ for (var sj = 0; sj < OPENCODE_SOURCES.length; sj++) {
 
 globalThis.__openusage_ctx.host.fs.subscribeFile(PI_AUTH_PATH);
 globalThis.patchDiscoverAccounts = discoverAccounts;
+globalThis.patchPrepareAccount = patchPrepareAccount;
 return patchLoadToken;
 })();
+var patchDiscoverAccounts = globalThis.patchDiscoverAccounts;
+var patchPrepareAccount = globalThis.patchPrepareAccount;

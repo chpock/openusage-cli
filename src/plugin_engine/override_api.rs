@@ -3,7 +3,7 @@
 /// The bootstrap JS (`override_api_bootstrap.js`) defines a function that
 /// accepts `pluginId` and sets up `globalThis.__openusage_override` with
 /// `replaceProbe` / `wrapProbe` / `resetProbe` / `replaceDiscoverAccounts` /
-/// `wrapDiscoverAccounts` / `resetDiscoverAccounts` helpers.
+/// `wrapDiscoverAccounts` / `resetDiscoverAccounts` / `replacePrepareAccount` helpers.
 ///
 /// # Invariants
 /// - The bootstrap function MUST be called AFTER the plugin entry script has
@@ -51,6 +51,21 @@ pub fn install_discover_accounts_override<'js>(
     ctx: &Ctx<'js>,
     callback: rquickjs::Function<'js>,
 ) -> Result<(), JsError> {
+    install_override(ctx, "replaceDiscoverAccounts", callback)
+}
+
+pub fn install_prepare_account_override<'js>(
+    ctx: &Ctx<'js>,
+    callback: rquickjs::Function<'js>,
+) -> Result<(), JsError> {
+    install_override(ctx, "replacePrepareAccount", callback)
+}
+
+fn install_override<'js>(
+    ctx: &Ctx<'js>,
+    method: &str,
+    callback: rquickjs::Function<'js>,
+) -> Result<(), JsError> {
     let globals = ctx.globals();
     let override_obj: rquickjs::Object = globals.get("__openusage_override").map_err(|_| {
         JsError::new(
@@ -59,13 +74,12 @@ pub fn install_discover_accounts_override<'js>(
         )
     })?;
 
-    let replace_fn: rquickjs::Function<'js> =
-        override_obj.get("replaceDiscoverAccounts").map_err(|_| {
-            JsError::new(
-                LifecycleStage::OverrideManifest,
-                "replaceDiscoverAccounts not found on __openusage_override",
-            )
-        })?;
+    let replace_fn: rquickjs::Function<'js> = override_obj.get(method).map_err(|_| {
+        JsError::new(
+            LifecycleStage::OverrideManifest,
+            format!("{method} not found on __openusage_override"),
+        )
+    })?;
 
     replace_fn
         .call::<(rquickjs::Function<'js>,), ()>((callback,))

@@ -1,13 +1,15 @@
 use crate::config::{AuthSource, EnabledAuthSources};
+use crate::plugin_engine::executor::{ExecutorFailure, PluginExecutor};
 use crate::plugin_engine::manifest::{LoadedPlugin, ManifestLine, PluginLink};
 use crate::plugin_engine::runtime::{self, MetricLine};
 use crate::restart_watcher::ProviderWatchCommand;
-use anyhow::anyhow;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, mpsc, oneshot, watch};
+
+pub const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,14 +66,95 @@ impl CachedPluginSnapshot {
     }
 }
 
+struct RefreshLifecycle {
+    state: StdMutex<RefreshLifecycleState>,
+    stop_tx: watch::Sender<bool>,
+    active_tx: watch::Sender<usize>,
+}
+
+struct RefreshLifecycleState {
+    accepting: bool,
+    active_requests: usize,
+}
+
+impl RefreshLifecycle {
+    fn new() -> Self {
+        let (stop_tx, _) = watch::channel(false);
+        let (active_tx, _) = watch::channel(0);
+        Self {
+            state: StdMutex::new(RefreshLifecycleState {
+                accepting: true,
+                active_requests: 0,
+            }),
+            stop_tx,
+            active_tx,
+        }
+    }
+
+    fn begin_request(self: &Arc<Self>) -> anyhow::Result<RefreshActivityGuard> {
+        let mut state = self.state.lock().expect("refresh lifecycle mutex");
+        if !state.accepting {
+            anyhow::bail!("daemon is stopping");
+        }
+        state.active_requests += 1;
+        self.active_tx.send_replace(state.active_requests);
+        Ok(RefreshActivityGuard {
+            lifecycle: Arc::clone(self),
+        })
+    }
+
+    fn stop(&self) {
+        let mut state = self.state.lock().expect("refresh lifecycle mutex");
+        state.accepting = false;
+        self.active_tx.send_replace(state.active_requests);
+        drop(state);
+        self.stop_tx.send_replace(true);
+    }
+
+    fn stop_receiver(&self) -> watch::Receiver<bool> {
+        self.stop_tx.subscribe()
+    }
+
+    async fn wait_until_idle(&self) {
+        let mut active = self.active_tx.subscribe();
+        loop {
+            let (accepting, active_requests) = {
+                let state = self.state.lock().expect("refresh lifecycle mutex");
+                (state.accepting, state.active_requests)
+            };
+            if !accepting && active_requests == 0 {
+                return;
+            }
+            if active.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn finish_request(&self) {
+        let mut state = self.state.lock().expect("refresh lifecycle mutex");
+        state.active_requests -= 1;
+        self.active_tx.send_replace(state.active_requests);
+    }
+}
+
+struct RefreshActivityGuard {
+    lifecycle: Arc<RefreshLifecycle>,
+}
+
+impl Drop for RefreshActivityGuard {
+    fn drop(&mut self) {
+        self.lifecycle.finish_request();
+    }
+}
+
 pub struct DaemonState {
     plugins: Vec<LoadedPlugin>,
-    app_data_dir: PathBuf,
-    app_version: String,
-    plugin_overrides_dir: Option<PathBuf>,
+    executor: PluginExecutor,
     enabled_auth_sources: EnabledAuthSources,
-    cache: RwLock<HashMap<String, Vec<CachedPluginSnapshot>>>,
-    refresh_lock: Mutex<()>,
+    cache: Arc<RwLock<HashMap<String, Vec<CachedPluginSnapshot>>>>,
+    refresh_lock: Arc<Mutex<()>>,
+    refresh_lifecycle: Arc<RefreshLifecycle>,
     /// Optional command sender for the provider file-monitor actor.
     /// When set, ClearProvider/ReplaceProvider are sent around each probe.
     monitor_cmd_tx: Option<mpsc::UnboundedSender<ProviderWatchCommand>>,
@@ -80,29 +163,17 @@ pub struct DaemonState {
 impl DaemonState {
     pub fn new(
         plugins: Vec<LoadedPlugin>,
-        app_data_dir: PathBuf,
-        app_version: String,
-        plugin_overrides_dir: Option<PathBuf>,
+        executor: PluginExecutor,
         monitor_cmd_tx: Option<mpsc::UnboundedSender<ProviderWatchCommand>>,
     ) -> Self {
-        log::debug!(
-            "initializing daemon state: plugins={}, app_data_dir={}, app_version={}, plugin_overrides_dir={}",
-            plugins.len(),
-            app_data_dir.display(),
-            app_version,
-            plugin_overrides_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "<none>".to_string())
-        );
+        log::debug!("initializing daemon state: plugins={}", plugins.len());
         Self {
             plugins,
-            app_data_dir,
-            app_version,
-            plugin_overrides_dir,
+            executor,
             enabled_auth_sources: EnabledAuthSources::default(),
-            cache: RwLock::new(HashMap::new()),
-            refresh_lock: Mutex::new(()),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            refresh_lock: Arc::new(Mutex::new(())),
+            refresh_lifecycle: Arc::new(RefreshLifecycle::new()),
             monitor_cmd_tx,
         }
     }
@@ -110,6 +181,26 @@ impl DaemonState {
     pub fn with_enabled_auth_sources(mut self, enabled_auth_sources: EnabledAuthSources) -> Self {
         self.enabled_auth_sources = enabled_auth_sources;
         self
+    }
+
+    pub fn executor_failure_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<ExecutorFailure>> {
+        self.executor.failure_receiver()
+    }
+
+    pub fn stop_refreshes(&self) {
+        self.refresh_lifecycle.stop();
+    }
+
+    pub async fn wait_for_refreshes(&self) {
+        self.refresh_lifecycle.wait_until_idle().await;
+    }
+
+    pub async fn drain_refreshes(&self) -> bool {
+        tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, self.wait_for_refreshes())
+            .await
+            .is_ok()
     }
 
     pub fn plugins_meta(&self) -> Vec<PluginMeta> {
@@ -175,158 +266,48 @@ impl DaemonState {
         None
     }
 
-    /// Atomically replace one provider's entire cache vector.
-    /// Accepts an empty vector to clear stale accounts from a valid empty
-    /// discovery result. This is the single-provider production operation
-    /// used by `refresh`.
-    async fn replace_provider_cache(
-        &self,
-        provider_id: &str,
-        snapshots: Vec<CachedPluginSnapshot>,
-    ) {
-        let mut cache = self.cache.write().await;
-        cache.insert(provider_id.to_string(), snapshots);
-    }
-
     pub async fn refresh(
         &self,
         plugin_ids: Option<Vec<String>>,
     ) -> anyhow::Result<Vec<CachedPluginSnapshot>> {
-        let requested_ids = plugin_ids.clone();
-        log::debug!("refresh requested for plugin_ids={:?}", requested_ids);
+        log::debug!("refresh requested for plugin_ids={:?}", plugin_ids);
+        let activity = self.refresh_lifecycle.begin_request()?;
+        let mut stopping = self.refresh_lifecycle.stop_receiver();
+        if *stopping.borrow_and_update() {
+            anyhow::bail!("daemon is stopping");
+        }
 
-        let _lock = self.refresh_lock.lock().await;
+        // A canceled caller waiting for serialization has not accepted work.
+        // Once acquired, the owned guard moves with the full provider round.
+        let refresh_guard = tokio::select! {
+            biased;
+            _ = stopping.changed() => anyhow::bail!("daemon is stopping"),
+            guard = Arc::clone(&self.refresh_lock).lock_owned() => guard,
+        };
         let selected = self.resolve_plugins(plugin_ids.as_deref());
-        let selected_ids: Vec<&str> = selected.iter().map(|p| p.manifest.id.as_str()).collect();
-        log::debug!(
-            "refresh started: selected_plugins={} {:?}",
-            selected.len(),
-            selected_ids
-        );
-
-        let mut snapshots = Vec::with_capacity(selected.len());
-        let mut refreshed_providers: Vec<String> = Vec::with_capacity(selected.len());
-
-        for plugin in selected {
-            let plugin_id = plugin.manifest.id.clone();
-            let data_dir = self.app_data_dir.clone();
-            let app_version = self.app_version.clone();
-            let plugin_overrides_dir = self.plugin_overrides_dir.clone();
-            let auth_sources: Vec<AuthSource> =
-                self.enabled_auth_sources.for_plugin(&plugin_id).to_vec();
-
-            // --- Provider file-monitor: clear subscriptions before probe ---
-            if let Some(cmd_tx) = &self.monitor_cmd_tx {
-                let (ack, rx) = oneshot::channel();
-                if cmd_tx
-                    .send(ProviderWatchCommand::ClearProvider {
-                        provider_id: plugin_id.clone(),
-                        ack,
-                    })
-                    .is_err()
-                {
-                    log::warn!(
-                        "[daemon] monitor channel closed before clear for {}",
-                        plugin_id
-                    );
-                } else {
-                    if rx.await.is_err() {
-                        log::warn!(
-                            "[daemon] {} acknowledgement canceled for {}",
-                            "clear",
-                            plugin_id
-                        );
-                    }
-                }
-            }
-
-            log::debug!("running probe for plugin {}", plugin_id);
-            let probe_result = tokio::task::spawn_blocking(move || {
-                runtime::run_probe_with_auth_sources(
-                    &plugin,
-                    &data_dir,
-                    &app_version,
-                    plugin_overrides_dir.as_deref(),
-                    &auth_sources,
-                )
-            })
+        let executor = self.executor.clone();
+        let enabled_auth_sources = self.enabled_auth_sources.clone();
+        let cache = Arc::clone(&self.cache);
+        let monitor_cmd_tx = self.monitor_cmd_tx.clone();
+        let mut refresh_task = tokio::spawn(async move {
+            let _activity = activity;
+            refresh_selected(
+                selected,
+                executor,
+                enabled_auth_sources,
+                cache,
+                monitor_cmd_tx,
+                refresh_guard,
+            )
             .await
-            .map_err(|err| anyhow!("plugin probe join error: {err}"))?;
+        });
 
-            let n_outputs = probe_result.outputs.len();
-            log::debug!(
-                "probe finished for plugin {}: outputs={}, subscriptions={}",
-                probe_result
-                    .outputs
-                    .first()
-                    .map(|o| o.provider_id.as_str())
-                    .unwrap_or(&plugin_id),
-                n_outputs,
-                probe_result.subscriptions.len(),
-            );
-
-            // Provider ID from the first output (all share the same provider).
-            let provider_id = probe_result
-                .outputs
-                .first()
-                .map(|o| o.provider_id.clone())
-                .unwrap_or_else(|| plugin_id.clone());
-
-            refreshed_providers.push(provider_id.clone());
-
-            // --- Provider file-monitor: replace subscriptions after probe ---
-            if let Some(cmd_tx) = &self.monitor_cmd_tx {
-                let (ack, rx) = oneshot::channel();
-                if cmd_tx
-                    .send(ProviderWatchCommand::ReplaceProvider {
-                        provider_id: provider_id.clone(),
-                        files: probe_result.subscriptions.clone(),
-                        ack,
-                    })
-                    .is_err()
-                {
-                    log::warn!(
-                        "[daemon] monitor channel closed before replace for {}",
-                        provider_id
-                    );
-                } else {
-                    if rx.await.is_err() {
-                        log::warn!(
-                            "[daemon] {} acknowledgement canceled for {}",
-                            "replace",
-                            provider_id
-                        );
-                    }
-                }
-            }
-
-            for output in probe_result.outputs {
-                snapshots.push(CachedPluginSnapshot::from_output(output));
-            }
+        tokio::select! {
+            biased;
+            result = &mut refresh_task => result
+                .map_err(|error| anyhow::anyhow!("daemon refresh task failed: {error}"))?,
+            _ = stopping.changed() => anyhow::bail!("daemon is stopping"),
         }
-
-        // Atomically replace each selected provider's cache vector,
-        // even for providers with zero outputs (valid empty discovery).
-        // Uses the production single-provider operation.
-        {
-            for provider_id in &refreshed_providers {
-                let provider_snapshots: Vec<CachedPluginSnapshot> = snapshots
-                    .iter()
-                    .filter(|s| s.provider_id == *provider_id)
-                    .cloned()
-                    .collect();
-                self.replace_provider_cache(provider_id, provider_snapshots)
-                    .await;
-            }
-        }
-
-        log::debug!(
-            "refresh finished: updated_snapshots={}, cache_size={}",
-            snapshots.len(),
-            self.cache.read().await.len()
-        );
-
-        Ok(snapshots)
     }
 
     pub async fn has_cached_for(&self, plugin_ids: Option<&[String]>) -> bool {
@@ -471,12 +452,112 @@ impl DaemonState {
             })
             .collect()
     }
+}
 
-    #[cfg(test)]
-    /// Replace the plugins list (test-only, no concurrent access).
-    pub fn set_plugins(&mut self, plugins: Vec<LoadedPlugin>) {
-        self.plugins = plugins;
+async fn refresh_selected(
+    selected: Vec<LoadedPlugin>,
+    executor: PluginExecutor,
+    enabled_auth_sources: EnabledAuthSources,
+    cache: Arc<RwLock<HashMap<String, Vec<CachedPluginSnapshot>>>>,
+    monitor_cmd_tx: Option<mpsc::UnboundedSender<ProviderWatchCommand>>,
+    _refresh_guard: OwnedMutexGuard<()>,
+) -> anyhow::Result<Vec<CachedPluginSnapshot>> {
+    let selected_ids: Vec<&str> = selected.iter().map(|p| p.manifest.id.as_str()).collect();
+    log::debug!(
+        "refresh started: selected_plugins={} {:?}",
+        selected.len(),
+        selected_ids
+    );
+
+    let mut snapshots = Vec::new();
+    for plugin in selected {
+        let plugin_id = plugin.manifest.id.clone();
+        let auth_sources: Vec<AuthSource> = enabled_auth_sources.for_plugin(&plugin_id).to_vec();
+
+        if let Some(cmd_tx) = &monitor_cmd_tx {
+            let (ack, rx) = oneshot::channel();
+            if cmd_tx
+                .send(ProviderWatchCommand::ClearProvider {
+                    provider_id: plugin_id.clone(),
+                    ack,
+                })
+                .is_err()
+            {
+                log::warn!(
+                    "[daemon] monitor channel closed before clear for {}",
+                    plugin_id
+                );
+            } else if rx.await.is_err() {
+                log::warn!(
+                    "[daemon] {} acknowledgement canceled for {}",
+                    "clear",
+                    plugin_id
+                );
+            }
+        }
+
+        log::debug!("running probe for plugin {}", plugin_id);
+        let probe_result = executor.refresh(plugin, auth_sources).await?;
+        let n_outputs = probe_result.outputs.len();
+        log::debug!(
+            "probe finished for plugin {}: outputs={}, subscriptions={}",
+            probe_result
+                .outputs
+                .first()
+                .map(|o| o.provider_id.as_str())
+                .unwrap_or(&plugin_id),
+            n_outputs,
+            probe_result.subscriptions.len(),
+        );
+
+        let provider_id = probe_result
+            .outputs
+            .first()
+            .map(|o| o.provider_id.clone())
+            .unwrap_or_else(|| plugin_id.clone());
+
+        if let Some(cmd_tx) = &monitor_cmd_tx {
+            let (ack, rx) = oneshot::channel();
+            if cmd_tx
+                .send(ProviderWatchCommand::ReplaceProvider {
+                    provider_id: provider_id.clone(),
+                    files: probe_result.subscriptions.clone(),
+                    ack,
+                })
+                .is_err()
+            {
+                log::warn!(
+                    "[daemon] monitor channel closed before replace for {}",
+                    provider_id
+                );
+            } else if rx.await.is_err() {
+                log::warn!(
+                    "[daemon] {} acknowledgement canceled for {}",
+                    "replace",
+                    provider_id
+                );
+            }
+        }
+
+        let provider_snapshots: Vec<CachedPluginSnapshot> = probe_result
+            .outputs
+            .into_iter()
+            .map(CachedPluginSnapshot::from_output)
+            .collect();
+        cache
+            .write()
+            .await
+            .insert(provider_id, provider_snapshots.clone());
+        snapshots.extend(provider_snapshots);
     }
+
+    log::debug!(
+        "refresh finished: updated_snapshots={}, cache_size={}",
+        snapshots.len(),
+        cache.read().await.len()
+    );
+
+    Ok(snapshots)
 }
 
 fn map_line(line: &ManifestLine) -> ManifestLineDto {
@@ -515,11 +596,28 @@ fn now_iso() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin_engine::executor::PluginExecutorConfig;
     use crate::plugin_engine::manifest::{LoadedPlugin, PluginManifest};
     use crate::plugin_engine::runtime::AccountRef;
     use crate::plugin_engine::runtime::ProgressFormat;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use tokio::sync::mpsc;
+
+    fn test_daemon(
+        plugins: Vec<LoadedPlugin>,
+        app_data_dir: PathBuf,
+        app_version: String,
+        plugin_overrides_dir: Option<PathBuf>,
+        monitor_cmd_tx: Option<mpsc::UnboundedSender<ProviderWatchCommand>>,
+    ) -> DaemonState {
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(app_data_dir, app_version)
+                .with_plugin_overrides_dir(plugin_overrides_dir),
+        )
+        .expect("test plugin executor");
+        DaemonState::new(plugins, executor, monitor_cmd_tx)
+    }
 
     fn test_plugin(entry_script: &str) -> LoadedPlugin {
         LoadedPlugin {
@@ -585,7 +683,7 @@ mod tests {
     }
 
     async fn state_with_cache(snapshots: Vec<CachedPluginSnapshot>) -> DaemonState {
-        let state = DaemonState::new(
+        let state = test_daemon(
             Vec::new(),
             PathBuf::from("."),
             "0.0.0-test".to_string(),
@@ -626,7 +724,7 @@ mod tests {
                 icon_data_url: "data:image/svg+xml;base64,".to_string(),
             })
             .collect();
-        let state = DaemonState::new(
+        let state = test_daemon(
             plugins,
             PathBuf::from("."),
             "0.0.0-test".to_string(),
@@ -803,7 +901,7 @@ mod tests {
         let app_data = std::env::temp_dir().join("daemon-ctrl-test");
         std::fs::create_dir_all(&app_data).ok();
 
-        let state = Arc::new(DaemonState::new(
+        let state = Arc::new(test_daemon(
             vec![plugin],
             app_data,
             "0.0.0-test".to_string(),
@@ -910,7 +1008,7 @@ mod tests {
         let app_data = std::env::temp_dir().join("daemon-ctrl-empty-test");
         std::fs::create_dir_all(&app_data).ok();
 
-        let state = Arc::new(DaemonState::new(
+        let state = Arc::new(test_daemon(
             vec![plugin],
             app_data,
             "0.0.0-test".to_string(),
@@ -993,7 +1091,7 @@ mod tests {
         let app_data = std::env::temp_dir().join("daemon-existence-test");
         std::fs::create_dir_all(&app_data).ok();
 
-        let state = Arc::new(DaemonState::new(
+        let state = Arc::new(test_daemon(
             vec![plugin],
             app_data,
             "0.0.0-test".to_string(),
@@ -1079,7 +1177,7 @@ mod tests {
         let app_data = std::env::temp_dir().join("daemon-custom-account-test");
         std::fs::create_dir_all(&app_data).ok();
 
-        let state = Arc::new(DaemonState::new(
+        let state = Arc::new(test_daemon(
             vec![plugin],
             app_data,
             "0.0.0-test".to_string(),
@@ -1108,84 +1206,45 @@ mod tests {
 
     #[tokio::test]
     async fn cache_replacement_removes_stale_account() {
-        let state = DaemonState::new(
-            Vec::new(),
-            PathBuf::from("."),
-            "0.0.0-test".to_string(),
+        let plugin = test_plugin(
+            r#"
+            var discoveries = 0;
+            globalThis.__openusage_plugin = {
+                discoverAccounts() {
+                    return ++discoveries === 1 ? [{id:'default'},{id:'secondary'}] : [{id:'default'}];
+                },
+                probe(ctx) { return {lines:[ctx.line.text({label:'Account',value:ctx.account.id})]}; }
+            };
+        "#,
+        );
+        let app_data = tempfile::tempdir().unwrap();
+        let state = test_daemon(
+            vec![plugin],
+            app_data.path().to_path_buf(),
+            "test".into(),
             None,
             None,
         );
-
-        // Insert two snapshots for the same provider (simulating two accounts).
-        {
-            let mut cache = state.cache.write().await;
-            cache.insert(
-                "test-provider".to_string(),
-                vec![
-                    CachedPluginSnapshot {
-                        provider_id: "test-provider".to_string(),
-                        display_name: "Test".to_string(),
-                        plan: None,
-                        warning: None,
-                        lines: vec![text_line()],
-                        fetched_at: now_iso(),
-                        account: AccountRef::default_account(),
-                    },
-                    CachedPluginSnapshot {
-                        provider_id: "test-provider".to_string(),
-                        display_name: "Test".to_string(),
-                        plan: None,
-                        warning: None,
-                        lines: vec![text_line()],
-                        fetched_at: now_iso(),
-                        account: AccountRef {
-                            id: "secondary".to_string(),
-                            origin: "native".to_string(),
-                            is_active: true,
-                            name: None,
-                        },
-                    },
-                ],
-            );
-        }
-
-        // Verify two snapshots exist.
-        {
-            let cache = state.cache.read().await;
-            assert_eq!(
-                cache.get("test-provider").map(|v| v.len()),
-                Some(2),
-                "should have two account snapshots before replacement"
-            );
-        }
-
-        // Replace with a single snapshot using the single-provider operation.
-        state
-            .replace_provider_cache(
-                "test-provider",
-                vec![CachedPluginSnapshot {
-                    provider_id: "test-provider".to_string(),
-                    display_name: "Test".to_string(),
-                    plan: None,
-                    warning: None,
-                    lines: vec![text_line()],
-                    fetched_at: now_iso(),
-                    account: AccountRef::default_account(),
-                }],
-            )
-            .await;
-
-        // Verify only one snapshot remains (stale account removed).
-        {
-            let cache = state.cache.read().await;
-            let snapshots = cache.get("test-provider").expect("should have entry");
-            assert_eq!(
-                snapshots.len(),
-                1,
-                "stale account should be removed after replacement"
-            );
-            assert_eq!(snapshots[0].account.id, "default");
-        }
+        state.refresh(None).await.unwrap();
+        assert_eq!(
+            state
+                .cached(None)
+                .await
+                .iter()
+                .map(|snapshot| snapshot.account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["default", "secondary"]
+        );
+        state.refresh(None).await.unwrap();
+        assert_eq!(
+            state
+                .cached(None)
+                .await
+                .iter()
+                .map(|snapshot| snapshot.account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["default"]
+        );
     }
 
     #[tokio::test]
@@ -1304,7 +1363,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_one_selects_default_irrespective_of_vector_order() {
-        let state = DaemonState::new(
+        let state = test_daemon(
             Vec::new(),
             PathBuf::from("."),
             "0.0.0-test".to_string(),
@@ -1356,7 +1415,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_one_returns_sole_non_default_account() {
-        let state = DaemonState::new(
+        let state = test_daemon(
             Vec::new(),
             PathBuf::from("."),
             "0.0.0-test".to_string(),
@@ -1396,7 +1455,7 @@ mod tests {
 
     #[tokio::test]
     async fn cached_one_returns_none_for_multiple_non_default_accounts() {
-        let state = DaemonState::new(
+        let state = test_daemon(
             Vec::new(),
             PathBuf::from("."),
             "0.0.0-test".to_string(),
@@ -1532,85 +1591,42 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_with_discovery_stores_two_accounts_then_empty_discovery_clears() {
-        // Same-state regression: first refresh discovers two accounts;
-        // after changing only the plugin script, a second refresh with
-        // valid empty discovery clears that exact provider cache.
-        // No fresh DaemonState or direct map mutation is substituted.
         let plugin = test_plugin(
             r#"
-            globalThis.__openusage_plugin = {
-                probe(ctx) {
-                    return { lines: [ctx.line.text({ label: "Account", value: ctx.account.id })] };
-                },
-                discoverAccounts(ctx) {
-                    return [
-                        { id: "work" },
-                        { id: "personal" }
-                    ];
-                }
-            };
-            "#,
+        var discoveryCalls = 0;
+        globalThis.__openusage_plugin = {
+            probe(ctx) {
+                return { lines: [ctx.line.text({ label: "Account", value: ctx.account.id })] };
+            },
+            discoverAccounts() {
+                if (++discoveryCalls > 1) return [];
+                return [{ id: "work" }, { id: "personal" }];
+            }
+        };
+        "#,
         );
-
-        let app_data = std::env::temp_dir().join("daemon-discovery-same-state-test");
-        std::fs::create_dir_all(&app_data).ok();
-
-        let mut state = Arc::new(DaemonState::new(
+        let app_data = tempfile::tempdir().expect("app data");
+        let state = test_daemon(
             vec![plugin],
-            app_data,
+            app_data.path().to_path_buf(),
             "0.0.0-test".to_string(),
             None,
             None,
-        ));
-
-        // First refresh: two accounts discovered.
-        let snapshots = state
-            .refresh(None)
-            .await
-            .expect("first refresh should succeed");
-        assert_eq!(snapshots.len(), 2, "should have two account snapshots");
-        assert_eq!(snapshots[0].account.id, "work");
-        assert_eq!(snapshots[1].account.id, "personal");
-
-        // Verify cache has two entries.
-        let cached = state.cached(None).await;
-        assert_eq!(cached.len(), 2);
-
-        // Mutate the plugin on the same state to return empty discovery.
-        // Only the test fixture input changes — same DaemonState, same cache.
-        let empty_plugin = test_plugin(
-            r#"
-            globalThis.__openusage_plugin = {
-                probe(ctx) {
-                    return { lines: [ctx.line.text({ label: "Status", value: "ok" })] };
-                },
-                discoverAccounts(ctx) {
-                    return [];
-                }
-            };
-            "#,
         );
-        // Replace the plugin in-place on the same state via test-only setter.
-        // SAFETY: test-only; no concurrent access during this sequential test.
-        let state_mut = Arc::get_mut(&mut state).expect("unique Arc ref in test");
-        state_mut.set_plugins(vec![empty_plugin]);
-
-        // Second refresh on the same state: empty discovery clears the provider.
-        let snapshots2 = state
-            .refresh(None)
-            .await
-            .expect("empty refresh should succeed");
-        assert!(
-            snapshots2.is_empty(),
-            "empty discovery should produce zero snapshots"
+        let first = state.refresh(None).await.expect("first refresh");
+        assert_eq!(
+            first
+                .iter()
+                .map(|snapshot| snapshot.account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["work", "personal"]
         );
+        assert_eq!(state.cached(None).await.len(), 2);
 
-        // Cache should be empty for this provider on the same state.
-        let cached2 = state.cached(None).await;
-        assert!(
-            cached2.is_empty(),
-            "cache should be empty after empty discovery on same state"
-        );
+        // A later empty authoritative discovery replaces the same provider's account vector.
+        let empty = state.refresh(None).await.expect("empty refresh");
+        assert!(empty.is_empty());
+        assert!(state.cached(None).await.is_empty());
     }
 
     #[tokio::test]
@@ -1639,7 +1655,7 @@ mod tests {
         let app_data = std::env::temp_dir().join("daemon-monitor-discovery-test");
         std::fs::create_dir_all(&app_data).ok();
 
-        let state = Arc::new(DaemonState::new(
+        let state = Arc::new(test_daemon(
             vec![plugin],
             app_data,
             "0.0.0-test".to_string(),
@@ -1726,7 +1742,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temporary app data");
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let sources = serde_yaml::from_str("default: [native]").expect("parse sources");
-        let mut state = DaemonState::new(
+        let mut state = test_daemon(
             vec![plugin],
             tmp.path().to_path_buf(),
             "0.0.0-test".to_string(),
@@ -1799,85 +1815,146 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_with_discovery_exception_replaces_two_accounts_with_provider_error() {
-        // Same DaemonState: two discovered snapshots then a discovery
-        // exception replaces them with exactly one default-account
-        // provider error snapshot.
         let plugin = test_plugin(
             r#"
-            globalThis.__openusage_plugin = {
-                probe(ctx) {
-                    return { lines: [ctx.line.text({ label: "Account", value: ctx.account.id })] };
-                },
-                discoverAccounts(ctx) {
-                    return [
-                        { id: "work" },
-                        { id: "personal" }
-                    ];
-                }
-            };
-            "#,
+        var discoveryCalls = 0;
+        globalThis.__openusage_plugin = {
+            probe(ctx) {
+                return { lines: [ctx.line.text({ label: "Account", value: ctx.account.id })] };
+            },
+            discoverAccounts() {
+                if (++discoveryCalls > 1) throw "discovery-exception";
+                return [{ id: "work" }, { id: "personal" }];
+            }
+        };
+        "#,
         );
-
-        let app_data = std::env::temp_dir().join("daemon-discovery-exception-test");
-        std::fs::create_dir_all(&app_data).ok();
-
-        let mut state = Arc::new(DaemonState::new(
+        let app_data = tempfile::tempdir().expect("app data");
+        let state = test_daemon(
             vec![plugin],
-            app_data,
+            app_data.path().to_path_buf(),
             "0.0.0-test".to_string(),
             None,
             None,
-        ));
+        );
+        let first = state.refresh(None).await.expect("first refresh");
+        assert_eq!(
+            first
+                .iter()
+                .map(|snapshot| snapshot.account.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["work", "personal"]
+        );
+        assert_eq!(state.cached(None).await.len(), 2);
 
-        // First refresh: two accounts discovered.
-        let snapshots = state.refresh(None).await.expect("first refresh");
-        assert_eq!(snapshots.len(), 2);
-        assert_eq!(snapshots[0].account.id, "work");
-        assert_eq!(snapshots[1].account.id, "personal");
+        let failed = state.refresh(None).await.expect("discovery error output");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].account, AccountRef::default_account());
+        assert!(
+            failed[0].lines[0]
+                .to_string()
+                .contains("discovery-exception")
+        );
         let cached = state.cached(None).await;
-        assert_eq!(cached.len(), 2);
-
-        // Replace with a plugin that throws in discoverAccounts.
-        let broken_plugin = test_plugin(
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].account, AccountRef::default_account());
+        assert!(
+            cached[0].lines[0]
+                .to_string()
+                .contains("discovery-exception")
+        );
+    }
+    #[tokio::test]
+    async fn canceled_caller_keeps_the_actual_serialization_lock_until_owned_completion() {
+        use crate::plugin_engine::executor::SandboxExecutorOptions;
+        use std::sync::Condvar;
+        let app_data = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let entered = Arc::new(StdMutex::new(Some(entered_tx)));
+        let release = Arc::new((StdMutex::new(false), Condvar::new()));
+        struct ReleaseOnDrop(Arc<(StdMutex<bool>, Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let release_guard = ReleaseOnDrop(Arc::clone(&release));
+        let native_release = Arc::clone(&release);
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(app_data.path(), "test").with_sandbox(
+                SandboxExecutorOptions::new(app_data.path()).with_before_plugin(Arc::new(
+                    move |ctx| {
+                        let entered = Arc::clone(&entered);
+                        let release = Arc::clone(&native_release);
+                        let block = rquickjs::Function::new(ctx.clone(), move || {
+                            if let Some(entered) = entered.lock().unwrap().take() {
+                                let _ = entered.send(());
+                            }
+                            let (lock, condition) = &*release;
+                            let mut released = lock.lock().unwrap();
+                            while !*released {
+                                released = condition.wait(released).unwrap();
+                            }
+                        })
+                        .map_err(|error| error.to_string())?;
+                        ctx.globals()
+                            .set("__block_probe", block)
+                            .map_err(|error| error.to_string())
+                    },
+                )),
+            ),
+        )
+        .unwrap();
+        let plugin = test_plugin(
             r#"
             globalThis.__openusage_plugin = {
-                probe(ctx) {
-                    return { lines: [ctx.line.text({ label: "Status", value: "ok" })] };
-                },
-                discoverAccounts(ctx) {
-                    throw "discovery-exception";
-                }
+                probe(ctx) { __block_probe(); return {lines:[ctx.line.text({label:'Ready',value:'yes'})]}; }
             };
-            "#,
+        "#,
         );
-        let state_mut = Arc::get_mut(&mut state).expect("unique Arc ref");
-        state_mut.set_plugins(vec![broken_plugin]);
-
-        // Second refresh: discovery exception produces one provider error.
-        let snapshots2 = state
-            .refresh(None)
-            .await
-            .expect("exception refresh should succeed");
-        assert_eq!(
-            snapshots2.len(),
-            1,
-            "exception should produce one error output"
-        );
-        assert_eq!(
-            snapshots2[0].account,
-            AccountRef::default_account(),
-            "discovery exception must carry default account"
-        );
+        let state = Arc::new(DaemonState::new(vec![plugin], executor.clone(), None));
+        let caller = {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move { state.refresh(None).await })
+        };
+        entered_rx.await.unwrap();
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
         assert!(
-            snapshots2[0].lines[0]
-                .to_string()
-                .contains("discovery-exception"),
-            "error output must mention the exception"
+            state.refresh_lock.try_lock().is_err(),
+            "owned work must hold the actual serialization lock after caller cancellation"
         );
+        drop(release_guard);
+        executor.stats().await.unwrap();
+        let acquired = tokio::time::timeout(Duration::from_secs(3), state.refresh_lock.lock())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.cached(None).await.len(),
+            1,
+            "publication precedes releasing serialization"
+        );
+        drop(acquired);
+        executor.close().await.unwrap();
+    }
 
-        // Cache must be replaced with exactly one error snapshot.
-        let cached2 = state.cached(None).await;
-        assert_eq!(cached2.len(), 1, "cache should have one error snapshot");
-        assert_eq!(cached2[0].account, AccountRef::default_account());
+    #[tokio::test]
+    async fn stopping_rejects_new_refresh_without_accepting_owner_work() {
+        let app_data = tempfile::tempdir().unwrap();
+        let state = test_daemon(
+            vec![test_plugin(
+                "globalThis.__openusage_plugin = {probe(){throw 'must not run';}};",
+            )],
+            app_data.path().to_path_buf(),
+            "test".into(),
+            None,
+            None,
+        );
+        state.stop_refreshes();
+        let error = state.refresh(None).await.unwrap_err();
+        assert!(error.to_string().contains("daemon is stopping"));
+        assert!(state.executor.stats().await.unwrap().providers.is_empty());
+        assert!(state.drain_refreshes().await);
     }
 }

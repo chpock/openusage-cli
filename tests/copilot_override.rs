@@ -3,7 +3,7 @@
 // Integration tests for the Copilot plugin override.
 //
 // Harness tests call the shared `ProviderSpec` runner,
-// which calls `execute_provider_in_context` (production probe code).
+// which uses the production persistent executor with isolated account contexts.
 // No manual Runtime/Context/override_api injection or discovery/probe loops.
 //
 // Tests assert actual `ProbeResult` (typed outputs with lines, accounts)
@@ -45,6 +45,7 @@ fn run_copilot_probe_with_sources(
     sources: &[AuthSource],
 ) -> (ProbeResult, Option<Value>) {
     let spec = ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: "copilot",
         plugin_name: "Copilot",
         plugin_source: &copilot_plugin_script(),
@@ -60,8 +61,11 @@ fn run_copilot_probe_with_sources(
     };
     match outcome {
         ProviderOutcome::Probe { result, assertion } => {
-            let obs = assertion.ok();
-            (result, obs)
+            let observations = assertion.expect("provider observations");
+            let instances = observations.instances_json();
+            let mut external = observations.external.expect("shared external fixture");
+            external["instances"] = instances;
+            (result, Some(external))
         }
         other => panic!("expected Probe outcome, got {:?}", other),
     }
@@ -185,16 +189,38 @@ fn copilot_override_private_state_stays_inside_closure() {
     "#,
     );
     let obs = obs.expect("privacy observation");
-    for binding in obs["privacy"]
-        .as_array()
-        .expect("private bindings checked during native request")
-    {
-        assert_eq!(
-            binding["visibility"], "undefined",
-            "private binding leaked: {}",
-            binding["name"]
-        );
+    let instances = obs["instances"].as_array().expect("instance observations");
+    let mut initializations = 0;
+    let mut probes = 0;
+    for instance in instances {
+        if instance["stage"] == "Initialization" {
+            initializations += 1;
+            assert_eq!(
+                instance["value"]["privateGlobals"],
+                serde_json::json!([]),
+                "{instance}"
+            );
+        }
+        if instance["stage"] != "AccountProbe" {
+            continue;
+        }
+        probes += 1;
+        for binding in instance["value"]["privacy"]
+            .as_array()
+            .expect("private bindings checked during this account's request")
+        {
+            assert_eq!(
+                binding["visibility"], "undefined",
+                "private binding leaked: {}",
+                binding["name"]
+            );
+        }
     }
+    assert_eq!(
+        initializations, 3,
+        "coordinator and both account contexts checked"
+    );
+    assert_eq!(probes, 2);
     assert_eq!(result.outputs.len(), 2);
     assert_credits(&result, "default", "native", None, true);
     assert_credits(&result, "opencode-0", "opencode", Some("OpenCode 2"), true);
@@ -1154,6 +1180,7 @@ fn copilot_override_only_default_soft_fail() {
     // Only one account — no suppression even if error policy is set.
     // HTTP 200 without quota data is a genuine native probe failure.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: "copilot",
         plugin_name: "Copilot",
         plugin_source: &copilot_plugin_script(),
@@ -1175,7 +1202,10 @@ fn copilot_override_only_default_soft_fail() {
         ProviderOutcome::Probe { result, assertion } => {
             assert!(!result.outputs.is_empty(), "expected probe outputs");
             assert_eq!(result.outputs[0].provider_id, "copilot");
-            let obs = assertion.expect("assertion should produce state");
+            let obs = assertion
+                .expect("assertion should produce state")
+                .external
+                .expect("shared fixture");
             assert_eq!(result.outputs.len(), 1);
             match &result.outputs[0].lines[..] {
                 [MetricLine::Badge { label, text, .. }] => {
@@ -1570,6 +1600,7 @@ fn copilot_override_fails_visibly_when_subscribefile_missing() {
     // Regression: missing subscribeFile should cause override init to fail
     // visibly rather than silently continuing.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: "copilot",
         plugin_name: "Copilot",
         plugin_source: &copilot_plugin_script(),
@@ -1624,19 +1655,19 @@ fn copilot_override_run_probe_lifecycle() {
         ;(function () {
           var ctx = globalThis.__openusage_ctx;
           var writeText = ctx.host.fs.writeText;
-          var requests = [];
-          var writes = [];
-          function observe() {
-            writeText(ctx.app.appDataDir + "/fixture-observed.json", JSON.stringify({requests: requests, writes: writes}));
+          var readText = ctx.host.fs.readText;
+          var observationPath = ctx.app.appDataDir + "/fixture-observed.json";
+          function observe(field, event) {
+            var observed = JSON.parse(readText(observationPath));
+            observed[field].push(event);
+            writeText(observationPath, JSON.stringify(observed));
           }
           ctx.host.fs.writeText = function (path, text) {
-            writes.push(path);
-            observe();
+            observe("writes", path);
             return writeText(path, text);
           };
           ctx.host.http.request = function (opts) {
-            requests.push({method: opts.method, url: opts.url, authorization: opts.headers.Authorization});
-            observe();
+            observe("requests", {method: opts.method, url: opts.url, authorization: opts.headers.Authorization});
             if (opts.method !== "GET" || opts.url !== "https://api.github.com/copilot_internal/user" ||
                 ["token test-access-token", "token native-state-token"].indexOf(opts.headers.Authorization) === -1) {
               throw new Error("unexpected fixture request");
@@ -1686,6 +1717,11 @@ fn copilot_override_run_probe_lifecycle() {
             fs::write(&native_path, r#"{"token":"native-state-token"}"#)
                 .expect("write native state");
         }
+        fs::write(
+            paths.app_data.join("fixture-observed.json"),
+            r#"{"requests":[],"writes":[]}"#,
+        )
+        .unwrap();
         let result = run_probe_in_sandbox(
             &plugin,
             &paths.app_data,
@@ -1756,6 +1792,11 @@ fn copilot_override_run_probe_lifecycle() {
         })();
         "#,
     );
+    fs::write(
+        paths.app_data.join("fixture-observed.json"),
+        r#"{"requests":[],"writes":[]}"#,
+    )
+    .unwrap();
     let result = run_probe_in_sandbox(
         &observed_plugin,
         &paths.app_data,
@@ -1839,41 +1880,43 @@ const HARNESS_SCRIPT: &str = r#"
     host: {
       fs: {
         exists: function (path) {
-          return Object.prototype.hasOwnProperty.call(globalThis.__test_state.files, path);
+          return __fixture_call({op:"fileExists",path:path});
         },
         readText: function (path) {
-          if (!Object.prototype.hasOwnProperty.call(globalThis.__test_state.files, path)) {
-            throw new Error("file not found: " + path);
-          }
-          if (globalThis.__test_state.readErrors && globalThis.__test_state.readErrors[path]) {
-            throw new Error("read error: " + path);
-          }
-          return globalThis.__test_state.files[path];
+          return __fixture_call({op:"fileRead",path:path});
         },
         writeText: function (path, text) {
-          globalThis.__test_state.writes.push({kind: "file", path: path});
-          globalThis.__test_state.files[path] = String(text);
+          text = String(text);
+          var event = {kind: "file", path: path};
+          globalThis.__test_state.writes.push(event);
+          __fixture_call({op:"record",kind:"write",value:event});
+          __fixture_call({op:"fileSet",path:path,text:text});
+          globalThis.__test_state.files[path] = text;
         },
         listDir: function () { return []; },
         subscribeFile: function (path) {
           if (typeof path !== "string" || path.trim().length === 0) return false;
           dedupSubscribe(path);
+          __fixture_call({op:"record",kind:"subscribe",value:path});
           return true;
         }
       },
       keychain: {
         readGenericPassword: function (service) {
-          if (Object.prototype.hasOwnProperty.call(globalThis.__test_state.keychain, service)) {
-            return globalThis.__test_state.keychain[service];
-          }
-          return null;
+          return __fixture_call({op:"keychainGet",service:service});
         },
         writeGenericPassword: function (service, value) {
-          globalThis.__test_state.writes.push({kind: "keychain", service: service});
+          var event = {kind:"keychain",service:service};
+          globalThis.__test_state.writes.push(event);
+          __fixture_call({op:"record",kind:"write",value:event});
+          __fixture_call({op:"keychainSet",service:service,text:String(value)});
           globalThis.__test_state.keychain[service] = String(value);
         },
         deleteGenericPassword: function (service) {
-          globalThis.__test_state.writes.push({kind: "delete", service: service});
+          var event = {kind:"delete",service:service};
+          globalThis.__test_state.writes.push(event);
+          __fixture_call({op:"record",kind:"write",value:event});
+          __fixture_call({op:"keychainDelete",service:service});
           delete globalThis.__test_state.keychain[service];
         }
       },
@@ -1893,15 +1936,15 @@ const HARNESS_SCRIPT: &str = r#"
           }
           var headers = cloneHeaders(opts.headers);
           var url = String(opts.url || "");
-          globalThis.__test_state.requests.push({
+          var request = {
             method: String(opts.method || "GET"),
             url: url,
             authorization: headers.Authorization || null
-          });
+          };
+          globalThis.__test_state.requests.push(request);
+          __fixture_call({op:"record",kind:"request",value:request});
 
-          var resp = globalThis.__test_state.responses.usage.length > 0
-            ? globalThis.__test_state.responses.usage.shift()
-            : null;
+          var resp = __fixture_call({op:"responseShift",pool:"usage"});
           if (!resp) {
             return { status: 500, headers: {}, bodyText: "{}" };
           }
@@ -1918,9 +1961,9 @@ const HARNESS_SCRIPT: &str = r#"
         }
       },
       log: {
-        info: function (msg) { globalThis.__test_state.logs.push("info:" + String(msg)); },
-        warn: function (msg) { globalThis.__test_state.logs.push("warn:" + String(msg)); },
-        error: function (msg) { globalThis.__test_state.logs.push("error:" + String(msg)); }
+        info: function (msg) { var value = "info:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); },
+        warn: function (msg) { var value = "warn:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); },
+        error: function (msg) { var value = "error:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); }
       }
     },
     util: {
@@ -2000,7 +2043,11 @@ const ASSERTION_SCRIPT: &str = r#"
     files: state.files,
     writes: state.writes,
     privacy: state.privacy,
-    logs: state.logs
+    logs: state.logs,
+    privateGlobals: ["ROUTE_REGISTRY", "OPENCODE_SOURCES", "COPILOT_PROVIDER_KEY",
+      "isNonEmptyString", "isPlainObject", "logWarn", "parseJsonLoose", "parseCopilotCredential", "discoverAccounts", "sj"].filter(function (name) {
+        return typeof globalThis[name] !== "undefined" || (0, eval)("typeof " + name) !== "undefined";
+    })
   });
 })();
 "#;

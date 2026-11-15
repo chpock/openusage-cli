@@ -50,18 +50,31 @@ var patchAppendSpend = (function () {
 globalThis.__openusage_function_overrides = {
   functions: [
     { target: "discoverAccounts", with: "patchDiscoverAccounts", mode: "replace" },
+    { target: "prepareAccount", with: "patchPrepareAccount", mode: "replace" },
   ],
 };
 
 var patchLoadApiKey = (function () {
   var sources = [
-    { id: "opencode-0", origin: "opencode", name: "OpenCode", path: "~/.local/share/opencode/auth.json" },
-    { id: "pi-0", origin: "pi", name: "Pi", path: "~/.pi/agent/auth.json" },
+    { id: "opencode-0", origin: "opencode", name: "OpenCode", path: "~/.local/share/opencode/auth.json", preparationRef: "opencode:openrouter" },
+    { id: "pi-0", origin: "pi", name: "Pi", path: "~/.pi/agent/auth.json", preparationRef: "pi:openrouter" },
   ];
   var routes = {};
 
   function isObject(value) {
     return value !== null && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function nativePreparationRef(id) {
+    return "native:" + JSON.stringify(id);
+  }
+
+  function tagNativeDescriptor(descriptor) {
+    if (!isObject(descriptor)) return descriptor;
+    var tagged = Object.assign({}, descriptor);
+    if (tagged.origin === undefined || tagged.origin === null) tagged.origin = "native";
+    if (tagged.origin === "native") tagged.preparationRef = nativePreparationRef(tagged.id);
+    return tagged;
   }
 
   function readEntry(ctx, source) {
@@ -107,8 +120,13 @@ var patchLoadApiKey = (function () {
   globalThis.patchDiscoverAccounts = function (ctx, original) {
     routes = {};
     var accounts = original ? original(ctx) : [
-      { id: "default", errorPolicy: "hide-if-other-account" },
+      { id: "default", origin: "native", preparationRef: nativePreparationRef("default"), errorPolicy: "hide-if-other-account" },
     ];
+    if (original && Array.isArray(accounts)) {
+      for (var nativeIndex = 0; nativeIndex < accounts.length; nativeIndex++) {
+        accounts[nativeIndex] = tagNativeDescriptor(accounts[nativeIndex]);
+      }
+    }
     for (var i = 0; i < sources.length; i++) {
       var source = sources[i];
       var route = {};
@@ -120,7 +138,7 @@ var patchLoadApiKey = (function () {
         route.error = error;
       }
       routes[source.id] = route;
-      accounts.push({ id: source.id, origin: source.origin, name: source.name });
+      accounts.push({ id: source.id, origin: source.origin, name: source.name, preparationRef: source.preparationRef });
     }
     if (ctx.host.claustrum) {
       try {
@@ -129,7 +147,7 @@ var patchLoadApiKey = (function () {
           var entry = entries[j];
           var id = "claustrum:" + entry.credentialId;
           routes[id] = { credentialId: entry.credentialId };
-          accounts.push({ id: id, origin: "claustrum", name: entry.name });
+          accounts.push({ id: id, origin: "claustrum", name: entry.name, preparationRef: entry.credentialId });
         }
       } catch (error) {
         routes["claustrum-error"] = { error: String(error) };
@@ -137,6 +155,46 @@ var patchLoadApiKey = (function () {
       }
     }
     return accounts;
+  };
+
+  globalThis.patchPrepareAccount = function (ctx, descriptor) {
+    if (!isObject(descriptor) || typeof descriptor.id !== "string" || !descriptor.id) {
+      throw "Invalid account preparation descriptor.";
+    }
+    delete routes[descriptor.id];
+    if (descriptor.origin === "claustrum" && descriptor.id === "claustrum-error" &&
+        (descriptor.preparationRef === undefined || descriptor.preparationRef === null)) {
+      routes[descriptor.id] = { error: "Claustrum is unavailable." };
+      return Object.assign({}, descriptor);
+    }
+    if (descriptor.origin === "native" && descriptor.id === "default" &&
+        descriptor.preparationRef === nativePreparationRef(descriptor.id)) {
+      return Object.assign({}, descriptor);
+    }
+    for (var sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+      var source = sources[sourceIndex];
+      if (descriptor.preparationRef !== source.preparationRef) continue;
+      if (descriptor.id !== source.id || descriptor.origin !== source.origin) {
+        throw "OpenRouter account routing metadata changed.";
+      }
+      var key;
+      try {
+        var entry = readEntry(ctx, source);
+        if (entry === undefined) throw source.name + " OpenRouter credentials are no longer available.";
+        key = readKey(entry, source);
+      } catch (error) {
+        routes[source.id] = { error: String(error) };
+        return { id: source.id, origin: source.origin, name: source.name, preparationRef: source.preparationRef };
+      }
+      routes[source.id] = { key: key };
+      return { id: source.id, origin: source.origin, name: source.name, preparationRef: source.preparationRef };
+    }
+    if (descriptor.origin === "claustrum" && typeof descriptor.preparationRef === "string" &&
+        descriptor.preparationRef.length > 0 && descriptor.id === "claustrum:" + descriptor.preparationRef) {
+      routes[descriptor.id] = { credentialId: descriptor.preparationRef };
+      return Object.assign({}, descriptor);
+    }
+    throw "Account has no valid preparation selector.";
   };
 
   globalThis.patchLoadApiKey = function (original, ctx) {
@@ -173,5 +231,7 @@ var patchLoadApiKey = (function () {
   }
   return globalThis.patchLoadApiKey;
 })();
+var patchDiscoverAccounts = globalThis.patchDiscoverAccounts;
+var patchPrepareAccount = globalThis.patchPrepareAccount;
 
 var patchRequestJson = (function () { return globalThis.patchRequestJson; })();

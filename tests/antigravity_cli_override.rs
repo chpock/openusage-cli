@@ -2,7 +2,13 @@
 mod hermetic;
 
 use hermetic::HermeticPaths;
-use openusage_cli::plugin_engine::{manifest, runtime};
+use openusage_cli::{
+    config::DEFAULT_AUTH_SOURCES,
+    plugin_engine::{
+        executor::{PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions},
+        manifest,
+    },
+};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -10,14 +16,16 @@ const HARNESS: &str = r#"
 ;(function () {
     var ctx = globalThis.__openusage_ctx;
     var cases = __CASES__;
-    var path = __PATH__;
+    var pathPrefix = __PATH_PREFIX__;
     var writeFile = ctx.host.fs.writeText;
     var observed = {probes: [], writes: [], reads: [], requests: [], warnings: [], infos: []};
     var initialGlobals = Object.getOwnPropertyNames(globalThis);
-    var current, selected, index = -1;
+    var current, selected, index = null;
     var now = 1800000000000;
     Date.now = function () { return now; };
-    function persist() { writeFile(path, JSON.stringify(observed)); }
+    function persist() {
+        if (index !== null) writeFile(pathPrefix + "-" + index + ".json", JSON.stringify(observed));
+    }
     function recordWrite(selector, service, account, value) {
         var entry = {probe: index, selector: selector, service: service, account: account, value: value};
         observed.writes.push(entry);
@@ -84,8 +92,11 @@ const HARNESS: &str = r#"
         return cases.map(function (_, i) { return {id: 'fixture-' + i}; });
     };
     globalThis.__openusage_plugin.probe = function (scoped) {
-        index += 1;
+        var match = /^fixture-(\d+)$/.exec(scoped.account.id);
+        if (!match) throw new Error('unexpected fixture account id: ' + scoped.account.id);
+        index = Number(match[1]);
         current = cases[index];
+        if (!current) throw new Error('fixture account has no case: ' + scoped.account.id);
         selected = {};
         try {
             if (current.preflight) scoped.host.keychain.writeGenericPasswordForAccount('gemini', 'antigravity', current.preflight);
@@ -105,12 +116,11 @@ const HARNESS: &str = r#"
             var privateGlobals = Object.getOwnPropertyNames(globalThis).filter(function (name) {
                 return initialGlobals.indexOf(name) < 0 && name !== '__openusage_override';
             });
-            var probe = {entries: current.entries, restored: restored, privateGlobals: privateGlobals};
+            var probe = {account: scoped.account.id, entries: current.entries, restored: restored, privateGlobals: privateGlobals};
             observed.probes.push(probe);
             persist();
         }
     };
-    persist();
 })();
 "#;
 
@@ -141,23 +151,70 @@ fn probe(paths: &HermeticPaths, cases: Vec<Value>, corrected: bool) -> (Vec<Valu
         )
         .expect("install the maintained caller correction");
     }
-    let observation = paths.root.join("observed.json");
+    let observation_prefix = paths.root.join("observed");
+    for index in 0..cases.len() {
+        let observation = paths.root.join(format!("observed-{index}.json"));
+        if observation.exists() {
+            fs::remove_file(observation).expect("clear stale account observation");
+        }
+    }
     plugin.entry_script.push_str(
         &HARNESS
             .replace("__CASES__", &serde_json::to_string(&cases).unwrap())
             .replace(
-                "__PATH__",
-                &serde_json::to_string(&observation.to_string_lossy()).unwrap(),
+                "__PATH_PREFIX__",
+                &serde_json::to_string(&observation_prefix.to_string_lossy()).unwrap(),
             ),
     );
-    let result = runtime::run_probe_in_sandbox(
-        &plugin,
-        &paths.app_data,
-        "test",
-        corrected.then_some(paths.overrides.as_path()),
-        &paths.root,
+    let config = PluginExecutorConfig::new(paths.app_data.clone(), "test")
+        .with_plugin_overrides_dir(corrected.then(|| paths.overrides.clone()))
+        .with_sandbox(SandboxExecutorOptions::new(paths.root.clone()));
+    let executor = PluginExecutor::spawn(config).expect("start persistent test executor");
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("create async test runtime");
+    let result = tokio.block_on(async {
+        let result = executor
+            .refresh(plugin, DEFAULT_AUTH_SOURCES.to_vec())
+            .await
+            .expect("refresh actual Antigravity CLI plugin");
+        executor
+            .close()
+            .await
+            .expect("close persistent test executor");
+        result
+    });
+    assert_eq!(
+        result.outputs.len(),
+        cases.len(),
+        "one result per fixture account"
     );
-    let observed: Value = serde_json::from_str(&fs::read_to_string(observation).unwrap()).unwrap();
+    let mut observed = json!({"probes": [], "writes": [], "reads": [], "requests": [], "warnings": [], "infos": []});
+    for index in 0..cases.len() {
+        let path = paths.root.join(format!("observed-{index}.json"));
+        let contents = fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "account observation {} missing: {error}; outputs: {:?}",
+                path.display(),
+                result.outputs
+            )
+        });
+        let instance: Value = serde_json::from_str(&contents).unwrap();
+        let probes = instance["probes"].as_array().unwrap();
+        assert_eq!(probes.len(), 1, "one account probe per persistent instance");
+        assert_eq!(
+            probes[0]["account"],
+            format!("fixture-{index}"),
+            "observations must be collected from the descriptor selected by ctx.account.id"
+        );
+        for key in ["probes", "writes", "reads", "requests", "warnings", "infos"] {
+            observed[key]
+                .as_array_mut()
+                .unwrap()
+                .extend(instance[key].as_array().unwrap().iter().cloned());
+        }
+    }
     assert_eq!(observed["probes"].as_array().unwrap().len(), cases.len());
     for probe in observed["probes"].as_array().unwrap() {
         assert_eq!(

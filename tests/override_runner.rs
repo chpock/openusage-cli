@@ -3,7 +3,7 @@
 // Integration tests for the override lifecycle runner.
 //
 // Contains the common contract suite for `run_lifecycle` (exec/load-only mode)
-// and for `execute_provider_in_context` (probe mode).
+// and the production persistent executor (provider mode).
 // Provider-specific lifecycle tests that call `run_probe` live in their own
 // files (codex_override.rs, copilot_override.rs).
 //
@@ -976,13 +976,14 @@ fn thrown_string_is_captured() {
     }
 }
 // ═══════════════════════════════════════════════════════════════════════
-// Probe mode: execute_provider_in_context via run_spec
+// Provider mode: persistent executor via ProviderSpec
 // ═══════════════════════════════════════════════════════════════════════
 
 #[test]
 fn probe_mode_sync_discovery_and_probe() {
     // Verify probe mode runs discoverAccounts synchronously and probes each.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "probe-sync",
         plugin_name: "Probe Sync",
         plugin_source: r#"
@@ -1030,6 +1031,7 @@ fn probe_mode_sync_discovery_and_probe() {
 fn probe_mode_async_discovery_resolves_promise() {
     // Verify probe mode handles async (Promise) discoverAccounts.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "probe-async",
         plugin_name: "Probe Async",
         plugin_source: r#"
@@ -1078,6 +1080,7 @@ fn probe_mode_async_discovery_resolves_promise() {
 fn probe_mode_async_probe_resolves_promise() {
     // Verify probe mode handles async (Promise) probe.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "probe-async2",
         plugin_name: "Probe Async2",
         plugin_source: r#"
@@ -1127,6 +1130,7 @@ fn probe_mode_async_probe_resolves_promise() {
 fn probe_mode_descriptor_error_policy_respected() {
     // Verify the errorPolicy field in discovery descriptors is respected.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "policy-test",
         plugin_name: "Policy Test",
         plugin_source: r#"
@@ -1178,6 +1182,7 @@ fn probe_mode_descriptor_error_policy_respected() {
 fn probe_mode_no_soft_fail_when_no_other_account() {
     // When only one account exists, soft-fail suppression must not apply.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "no-suppress",
         plugin_name: "No Suppress",
         plugin_source: r#"
@@ -1218,11 +1223,10 @@ fn probe_mode_no_soft_fail_when_no_other_account() {
 }
 
 #[test]
-fn probe_mode_output_proves_execute_provider_in_context() {
-    // Verify that outputs contain provider_id, display_name, and account
-    // with correct structure — proving execution came from
-    // execute_provider_in_context, not a manual JS loop.
+fn probe_mode_preserves_manifest_metadata_and_discovery_identity() {
+    // Provider metadata comes from the manifest and identity from validated discovery.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "provenance",
         plugin_name: "Provenance Test",
         plugin_source: r#"
@@ -1254,9 +1258,6 @@ fn probe_mode_output_proves_execute_provider_in_context() {
     match outcome {
         ProviderOutcome::Probe { result, assertion } => {
             assert_eq!(result.outputs.len(), 1);
-            // provider_id and display_name come from LoadedPlugin manifest,
-            // which execute_provider_in_context sets. A manual JS loop
-            // would lack these typed fields.
             assert_eq!(result.outputs[0].provider_id, "provenance");
             assert_eq!(result.outputs[0].display_name, "Provenance Test");
             assert_eq!(result.outputs[0].account.id, "acct-1");
@@ -1271,6 +1272,7 @@ fn probe_mode_output_proves_execute_provider_in_context() {
 fn probe_mode_post_probe_assertion_observes_mock_state() {
     // Verify assertion script evaluates after probe and captures mock state.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "post-assert",
         plugin_name: "",
         plugin_source: r#"
@@ -1296,7 +1298,7 @@ fn probe_mode_post_probe_assertion_observes_mock_state() {
         ProviderOutcome::Probe { result, assertion } => {
             assert_eq!(result.outputs.len(), 1, "default account output");
             let obs = assertion.expect("assertion should succeed");
-            assert_eq!(obs["requests"][0]["url"], "mock-url");
+            assert_eq!(obs.sole_probe()["requests"][0]["url"], "mock-url");
         }
         other => panic!("expected Probe outcome, got {:?}", other),
     }
@@ -1309,6 +1311,7 @@ fn probe_mode_post_probe_assertion_observes_mock_state() {
 fn discovery_non_array_return_is_error() {
     // discoverAccounts returns an object (not an array).
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "non-arr",
         plugin_name: "",
         plugin_source: r#"
@@ -1343,6 +1346,7 @@ fn discovery_non_array_return_is_error() {
 fn discovery_non_object_descriptor_is_error() {
     // discoverAccounts returns an array containing a non-object element.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "non-obj",
         plugin_name: "",
         plugin_source: r#"
@@ -1377,6 +1381,7 @@ fn discovery_non_object_descriptor_is_error() {
 fn discovery_empty_id_is_error() {
     // discoverAccounts returns a descriptor with an empty id.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "empty-id",
         plugin_name: "",
         plugin_source: r#"
@@ -1412,6 +1417,7 @@ fn discovery_duplicate_id_is_error() {
     // discoverAccounts returns descriptors with duplicate ids.
     // Current contract: duplicate discovery ids are invalid.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "dup-id",
         plugin_name: "",
         plugin_source: r#"
@@ -1448,6 +1454,7 @@ fn discovery_duplicate_id_is_error() {
 fn discovery_over_32_descriptors_is_error() {
     // discoverAccounts returns 33 descriptors (over the max of 32).
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "over-32",
         plugin_name: "",
         plugin_source: r#"
@@ -1484,6 +1491,7 @@ fn discovery_over_32_descriptors_is_error() {
 fn discovery_non_function_is_error() {
     // discoverAccounts is present but not a function.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "non-fn",
         plugin_name: "",
         plugin_source: r#"
@@ -1518,6 +1526,7 @@ fn discovery_non_function_is_error() {
 fn discovery_getter_throws_is_error() {
     // discoverAccounts accessor throws an exception.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "getter-throw",
         plugin_name: "",
         plugin_source: r#"
@@ -1555,6 +1564,7 @@ fn discovery_getter_throws_is_error() {
 fn discovery_invocation_throw_is_error() {
     // discoverAccounts function throws an exception.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "invoke-throw",
         plugin_name: "",
         plugin_source: r#"
@@ -1596,6 +1606,7 @@ fn discovery_invocation_throw_is_error() {
 fn discovery_empty_array_yields_zero_outputs() {
     // discoverAccounts returns an empty array → zero probe outputs.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "empty-disc",
         plugin_name: "",
         plugin_source: r#"
@@ -1634,6 +1645,7 @@ fn discovery_empty_array_yields_zero_outputs() {
 fn discovery_null_falls_back_to_single_account_probe() {
     // discoverAccounts is null → falls back to one probe with the default account.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "null-disc",
         plugin_name: "",
         plugin_source: r#"
@@ -1679,6 +1691,7 @@ fn discovery_null_falls_back_to_single_account_probe() {
 fn discovery_undefined_falls_back_to_single_account_probe() {
     // discoverAccounts is undefined → falls back to one probe with the default account.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "undef-disc",
         plugin_name: "",
         plugin_source: r#"
@@ -1724,6 +1737,7 @@ fn discovery_probe_account_field_ignored() {
     // Probe returns an account field with mismatched id — must be ignored.
     // The descriptor's id and origin are authoritative.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ignore-acct",
         plugin_name: "",
         plugin_source: r#"
@@ -1773,6 +1787,7 @@ fn discovery_probe_account_field_ignored() {
 fn discovery_origin_opencode_appears_in_output() {
     // Descriptor origin "opencode" must appear in the probe output's account.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "origin-open",
         plugin_name: "",
         plugin_source: r#"
@@ -1816,6 +1831,7 @@ fn discovery_origin_opencode_appears_in_output() {
 fn discovery_origin_missing_defaults_native() {
     // Descriptor without origin field must default to "native" in output.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "origin-default",
         plugin_name: "",
         plugin_source: r#"
@@ -1858,6 +1874,7 @@ fn discovery_origin_missing_defaults_native() {
 fn discovery_origin_null_equals_native() {
     // Descriptor with null origin defaults to "native".
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "origin-null",
         plugin_name: "",
         plugin_source: r#"
@@ -1900,6 +1917,7 @@ fn discovery_origin_null_equals_native() {
 fn discovery_origin_empty_is_error() {
     // Descriptor with empty origin string must be a validation error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "origin-empty",
         plugin_name: "",
         plugin_source: r#"
@@ -1936,6 +1954,7 @@ fn discovery_origin_empty_is_error() {
 fn discovery_origin_non_string_is_error() {
     // Descriptor with non-string origin must be a validation error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "origin-nonstr",
         plugin_name: "",
         plugin_source: r#"
@@ -1972,6 +1991,7 @@ fn discovery_origin_non_string_is_error() {
 fn discovery_origin_accessor_throws_is_error() {
     // Descriptor with accessor-throwing origin must be a validation error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "origin-throw",
         plugin_name: "",
         plugin_source: r#"
@@ -2016,6 +2036,7 @@ fn discovery_origin_accessor_throws_is_error() {
 fn discovery_error_policy_invalid_string_is_error() {
     // errorPolicy set to an unrecognized string must be a validation error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ep-inv-str",
         plugin_name: "",
         plugin_source: r#"
@@ -2052,6 +2073,7 @@ fn discovery_error_policy_invalid_string_is_error() {
 fn discovery_error_policy_non_string_is_error() {
     // errorPolicy set to a number must be a validation error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ep-non-str",
         plugin_name: "",
         plugin_source: r#"
@@ -2088,6 +2110,7 @@ fn discovery_error_policy_non_string_is_error() {
 fn discovery_error_policy_accessor_throws_is_error() {
     // errorPolicy accessor throws must be a validation error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ep-throw",
         plugin_name: "",
         plugin_source: r#"
@@ -2128,6 +2151,7 @@ fn discovery_error_policy_accessor_throws_is_error() {
 fn discovery_error_policy_absent_is_valid() {
     // errorPolicy absent must be accepted (no policy).
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ep-absent",
         plugin_name: "",
         plugin_source: r#"
@@ -2167,6 +2191,7 @@ fn discovery_error_policy_absent_is_valid() {
 fn discovery_error_policy_null_is_valid() {
     // errorPolicy null must be accepted (no policy).
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ep-null",
         plugin_name: "",
         plugin_source: r#"
@@ -2206,6 +2231,7 @@ fn discovery_error_policy_null_is_valid() {
 fn discovery_error_policy_undefined_is_valid() {
     // errorPolicy undefined must be accepted (no policy).
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ep-undef",
         plugin_name: "",
         plugin_source: r#"
@@ -2245,6 +2271,7 @@ fn discovery_error_policy_undefined_is_valid() {
 fn discovery_ctx_account_id_only() {
     // The ctx.account passed to probe must only have an id — no origin.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ctx-account",
         plugin_name: "",
         plugin_source: r#"
@@ -2301,6 +2328,7 @@ fn single_account_probe_account_field_ignored() {
     // Single-account mode (no discoverAccounts): probe result.account is ignored.
     // Always uses default account with native origin.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "ignore-single",
         plugin_name: "",
         plugin_source: r#"
@@ -2347,6 +2375,7 @@ fn single_account_probe_account_field_ignored() {
 fn discovery_rejected_promise_preserves_error_detail() {
     // discoverAccounts returns a rejected Promise → error preserves detail.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "reject-disc",
         plugin_name: "",
         plugin_source: r#"
@@ -2390,6 +2419,7 @@ fn discovery_rejected_promise_preserves_error_detail() {
 fn probe_mode_assertion_decode_error_returns_typed_err() {
     // Assertion returns bad JSON -> ResultDecode error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "bad-assert-json",
         plugin_name: "",
         plugin_source: r#"
@@ -2422,6 +2452,7 @@ fn probe_mode_assertion_decode_error_returns_typed_err() {
 fn probe_mode_assertion_non_string_returns_typed_err() {
     // Assertion returns a number -> ResultDecode error with type info.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "non-str-assert",
         plugin_name: "",
         plugin_source: r#"
@@ -2459,6 +2490,7 @@ fn probe_mode_assertion_non_string_returns_typed_err() {
 fn probe_mode_assertion_execution_throw_returns_typed_err() {
     // Assertion throws -> Execution error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "assert-throw",
         plugin_name: "",
         plugin_source: r#"
@@ -2491,6 +2523,7 @@ fn probe_mode_assertion_execution_throw_returns_typed_err() {
 fn probe_mode_assertion_empty_script_returns_typed_err() {
     // Empty assertion script -> Execution error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "empty-assert",
         plugin_name: "",
         plugin_source: r#"
@@ -2518,6 +2551,7 @@ fn probe_mode_assertion_empty_script_returns_typed_err() {
 fn probe_mode_assertion_promise_resolves_to_json() {
     // Assertion returns a Promise that resolves to a JSON string.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "promise-assert",
         plugin_name: "",
         plugin_source: r#"
@@ -2539,7 +2573,7 @@ fn probe_mode_assertion_promise_resolves_to_json() {
         ProviderOutcome::Probe { result, assertion } => {
             assert_eq!(result.outputs.len(), 1);
             let obs = assertion.expect("Promise assertion should resolve to JSON");
-            assert_eq!(obs["value"], 99);
+            assert_eq!(obs.sole_probe()["value"], 99);
         }
         other => panic!("expected Probe outcome, got {:?}", other),
     }
@@ -2549,6 +2583,7 @@ fn probe_mode_assertion_promise_resolves_to_json() {
 fn probe_mode_assertion_promise_rejected_returns_typed_err() {
     // Assertion returns a rejected Promise -> Execution error.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: None,
         plugin_id: "promise-reject",
         plugin_name: "",
         plugin_source: r#"

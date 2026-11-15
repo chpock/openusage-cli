@@ -3,7 +3,7 @@
 // Integration tests for the Codex plugin override.
 //
 // In-memory cases use the shared ProviderSpec runner and production
-// execute_provider_in_context; filesystem cases use the sandbox or daemon.
+// persistent executor; filesystem cases use the sandbox or daemon.
 // No manual Runtime/Context/override_api injection or discovery/probe loops.
 //
 // Tests assert actual `ProbeResult` (typed outputs with lines, accounts)
@@ -50,6 +50,7 @@ fn run_codex_probe_with_sources(
     sources: &[AuthSource],
 ) -> (ProbeResult, Option<Value>) {
     let spec = ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: "codex",
         plugin_name: "Codex",
         plugin_source: &codex_plugin_script(),
@@ -65,8 +66,11 @@ fn run_codex_probe_with_sources(
     };
     match outcome {
         ProviderOutcome::Probe { result, assertion } => {
-            let obs = assertion.ok();
-            (result, obs)
+            let observations = assertion.expect("provider observations");
+            let instances = observations.instances_json();
+            let mut external = observations.external.expect("shared external fixture");
+            external["instances"] = instances;
+            (result, Some(external))
         }
         other => panic!("expected Probe outcome, got {:?}", other),
     }
@@ -243,9 +247,9 @@ fn codex_override_reset_details_follow_successful_usage_credentials() {
                 var path = {path:?};
                 var native = {native};
                 function put(token) {{
-                    __test_state.files[path] = JSON.stringify(native
+                    __fixture_external_write(path, JSON.stringify(native
                         ? {{tokens:{{access_token:token, refresh_token:"refresh", account_id:"subject"}}}}
-                        : {{openai:{{access:token, refresh:"refresh", accountId:"subject"}}}});
+                        : {{openai:{{access:token, refresh:"refresh", accountId:"subject"}}}}));
                 }}
                 put("old");
                 if ({mode:?} === "proactive") {{
@@ -383,9 +387,9 @@ fn codex_override_reloaded_account_conflict_stops_before_refresh() {
         let setup = format!(
             r#"
             function put(subject) {{
-                __test_state.files[{path:?}] = JSON.stringify({native}
+                __fixture_external_write({path:?}, JSON.stringify({native}
                     ? {{tokens:{{access_token:"old", refresh_token:"refresh", account_id:subject}}}}
-                    : {{openai:{{access:"old", refresh:"refresh", accountId:subject}}}});
+                    : {{openai:{{access:"old", refresh:"refresh", accountId:subject}}}}));
             }}
             put("original");
             __test_state.onRequest = function() {{put("different");}};
@@ -407,7 +411,7 @@ fn codex_override_native_reload_to_api_key_is_a_conflict() {
         r#"
         __test_state.files["~/.config/codex/auth.json"] = JSON.stringify({tokens:{access_token:"old",refresh_token:"refresh"}});
         __test_state.onRequest = function() {
-            __test_state.files["~/.config/codex/auth.json"] = JSON.stringify({OPENAI_API_KEY:"not-an-oauth-account"});
+            __fixture_external_write("~/.config/codex/auth.json", JSON.stringify({OPENAI_API_KEY:"not-an-oauth-account"}));
         };
         __test_state.responses.usage.push({status:401});
     "#,
@@ -425,7 +429,7 @@ fn codex_override_auth_subject_change_during_refresh_prevents_writeback() {
         __test_state.files["~/.local/share/opencode/auth.json"] = JSON.stringify({openai:{access:"old",refresh:"refresh",accountId:"original"}});
         __test_state.onRequest = function(opts) {
             if (opts.url.indexOf("/oauth/token") !== -1) {
-                __test_state.files["~/.local/share/opencode/auth.json"] = JSON.stringify({openai:{access:"external",refresh:"external-refresh",accountId:"different"}});
+                __fixture_external_write("~/.local/share/opencode/auth.json", JSON.stringify({openai:{access:"external",refresh:"external-refresh",accountId:"different"}}));
             }
         };
         __test_state.responses.usage.push({status:401});
@@ -455,10 +459,10 @@ fn codex_override_inactive_reordered_account_never_refreshes_other_identity() {
             {accountId:"selected",isActive:false,data:{access:"old",refresh:"refresh",accountId:"selected"}}
         ]});
         __test_state.onRequest = function() {
-            __test_state.files["~/.local/share/opencode/accounts.json"] = JSON.stringify({openai:[
+            __fixture_external_write("~/.local/share/opencode/accounts.json", JSON.stringify({openai:[
                 {accountId:"active",isActive:true},
                 {accountId:"different",isActive:false,data:{access:"wrong",refresh:"wrong-refresh"}}
-            ]});
+            ]}));
         };
         __test_state.responses.usage.push({status:401});
     "#,
@@ -480,7 +484,15 @@ fn codex_override_private_state_stays_inside_closure() {
     let (result, obs) = run_codex_probe_with_sources("", &[]);
     assert!(result.outputs.is_empty(), "{result:?}");
     let obs = obs.unwrap();
-    assert_eq!(obs["privateGlobals"], serde_json::json!([]));
+    let instances = obs["instances"].as_array().expect("instance observations");
+    assert!(!instances.is_empty());
+    for instance in instances {
+        assert_eq!(
+            instance["value"]["privateGlobals"],
+            serde_json::json!([]),
+            "{instance}"
+        );
+    }
     assert_eq!(obs["subscriptions"].as_array().unwrap().len(), 5);
 }
 
@@ -586,7 +598,7 @@ fn codex_override_native_default_source() {
     // Native token used.
     assert_eq!(first_request_auth(&obs), "Bearer native-token");
 
-    // Probe result has correct metadata from execute_provider_in_context.
+    // Probe metadata remains host-authoritative.
     assert!(!result.outputs.is_empty(), "expected at least one output");
     assert_eq!(result.outputs[0].provider_id, "codex");
     assert_eq!(result.outputs[0].display_name, "Codex");
@@ -1408,7 +1420,7 @@ fn codex_override_reloads_opencode_auth_before_refresh() {
           var first = opts.request();
           if (!__test_ctx.util.isAuthStatus(first.status)) return first;
 
-          __test_state.files["~/.local/share/opencode/auth.json"] = JSON.stringify({
+          __fixture_external_write("~/.local/share/opencode/auth.json", JSON.stringify({
             openai: {
               type: "oauth",
               refresh: "new-refresh-from-opencode",
@@ -1416,7 +1428,7 @@ fn codex_override_reloads_opencode_auth_before_refresh() {
               expires: 1776806966592,
               accountId: "acc-123"
             }
-          });
+          }));
 
           var refreshed = opts.refresh();
           if (!refreshed) return first;
@@ -1647,6 +1659,7 @@ fn codex_override_keeps_not_logged_in_error_without_valid_fallback_payload() {
 fn codex_override_only_default_soft_fail() {
     // Only one account with error policy hide-if-other-account -> no suppression.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: "codex",
         plugin_name: "Codex",
         plugin_source: &codex_plugin_script(),
@@ -2188,6 +2201,7 @@ fn codex_override_fails_visibly_when_subscribefile_missing() {
     // Regression: missing subscribeFile should cause override init to fail
     // visibly rather than silently continuing.
     let outcome = run_provider_probe(&ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: "codex",
         plugin_name: "Codex",
         plugin_source: &codex_plugin_script(),
@@ -2433,18 +2447,19 @@ async fn codex_override_daemon_disabled_sources_preserve_candidate_subscriptions
         entry_script: codex_plugin_script(),
         icon_data_url: "data:image/svg+xml;base64,".into(),
     };
+    use openusage_cli::plugin_engine::executor::{
+        PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions,
+    };
     let (tx, mut rx) = mpsc::unbounded_channel();
-    // No probes are enabled: daemon evaluation/discovery is safe in this isolated
-    // child even though DaemonState has no sandbox parameter.
+    let executor = PluginExecutor::spawn(
+        PluginExecutorConfig::new(&paths.app_data, "test")
+            .with_plugin_overrides_dir(Some(paths.overrides.clone()))
+            .with_sandbox(SandboxExecutorOptions::new(&paths.root)),
+    )
+    .expect("sandboxed plugin executor");
     let state = Arc::new(
-        DaemonState::new(
-            vec![plugin],
-            paths.app_data.clone(),
-            "test".into(),
-            Some(paths.overrides.clone()),
-            Some(tx),
-        )
-        .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap()),
+        DaemonState::new(vec![plugin], executor, Some(tx))
+            .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap()),
     );
     let refresh_state = state.clone();
     let refresh = tokio::spawn(async move { refresh_state.refresh(None).await });
@@ -2562,34 +2577,29 @@ const HARNESS_SCRIPT: &str = r#"
     host: {
       fs: {
         exists: function (path) {
-          return Object.prototype.hasOwnProperty.call(globalThis.__test_state.files, path);
+          return __fixture_call({op:"fileExists",path:path});
         },
         readText: function (path) {
-          if (!Object.prototype.hasOwnProperty.call(globalThis.__test_state.files, path)) {
-            throw new Error("file not found: " + path);
-          }
-          if (globalThis.__test_state.readErrors && globalThis.__test_state.readErrors[path]) {
-            throw new Error("read error: " + path);
-          }
-          return globalThis.__test_state.files[path];
+          return __fixture_call({op:"fileRead",path:path});
         },
         writeText: function (path, text) {
+          text = String(text);
           globalThis.__test_state.writes.push(path);
-          globalThis.__test_state.files[path] = String(text);
+          __fixture_call({op:"record",kind:"write",value:path});
+          __fixture_call({op:"fileSet",path:path,text:text});
+          globalThis.__test_state.files[path] = text;
         },
         listDir: function () { return []; },
         subscribeFile: function (path) {
           if (typeof path !== "string" || path.trim().length === 0) return false;
           dedupSubscribe(path);
+          __fixture_call({op:"record",kind:"subscribe",value:path});
           return true;
         }
       },
       env: {
         get: function (name) {
-          if (Object.prototype.hasOwnProperty.call(globalThis.__test_state.env, name)) {
-            return globalThis.__test_state.env[name];
-          }
-          return null;
+          return __fixture_call({op:"envGet",name:name});
         }
       },
       keychain: {
@@ -2604,23 +2614,23 @@ const HARNESS_SCRIPT: &str = r#"
           opts = opts || {};
           var headers = cloneHeaders(opts.headers);
           var url = String(opts.url || "");
-          globalThis.__test_state.requests.push({
+          var request = {
             method: String(opts.method || "GET"),
             url: url,
             authorization: headers.Authorization || null,
             accountId: headers["ChatGPT-Account-Id"] || null,
             bodyText: opts.bodyText || null
-          });
+          };
+          globalThis.__test_state.requests.push(request);
+          __fixture_call({op:"record",kind:"request",value:request});
 
           if (typeof globalThis.__test_state.onRequest === "function") {
             globalThis.__test_state.onRequest(opts);
           }
           var pool = url.indexOf("/oauth/token") !== -1
-            ? globalThis.__test_state.responses.refresh
-            : url.indexOf("/rate-limit-reset-credits") !== -1
-              ? globalThis.__test_state.responses.details
-              : globalThis.__test_state.responses.usage;
-          var resp = pool.length > 0 ? pool.shift() : null;
+            ? "refresh"
+            : url.indexOf("/rate-limit-reset-credits") !== -1 ? "details" : "usage";
+          var resp = __fixture_call({op:"responseShift",pool:pool});
           if (!resp) {
             return { status: 500, headers: {}, bodyText: "{}" };
           }
@@ -2643,10 +2653,10 @@ const HARNESS_SCRIPT: &str = r#"
         }
       },
       log: {
-        debug: function (msg) { globalThis.__test_state.logs.push("debug:" + String(msg)); },
-        info: function (msg) { globalThis.__test_state.logs.push("info:" + String(msg)); },
-        warn: function (msg) { globalThis.__test_state.logs.push("warn:" + String(msg)); },
-        error: function (msg) { globalThis.__test_state.logs.push("error:" + String(msg)); }
+        debug: function (msg) { var value = "debug:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); },
+        info: function (msg) { var value = "info:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); },
+        warn: function (msg) { var value = "warn:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); },
+        error: function (msg) { var value = "error:" + String(msg); globalThis.__test_state.logs.push(value); __fixture_call({op:"record",kind:"log",value:value}); }
       }
     },
     util: {
@@ -2718,9 +2728,7 @@ const HARNESS_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Post-probe assertion script — captures test state as JSON for Rust assertions.
-/// This is evaluated after `execute_provider_in_context` finishes, so all
-/// probe-induced file writes, requests, and subscriptions are available.
+/// Captures the current instance's private visibility and external observations.
 const ASSERTION_SCRIPT: &str = r#"
 (function() {
   var state = globalThis.__test_state;

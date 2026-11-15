@@ -242,12 +242,18 @@ fn output_contract_warning_does_not_bypass_empty_result_or_suppression() {
     else {
         return;
     };
+    let output = probe(&paths, "return {warning:'Partial',lines:[]};");
+    assert_eq!(output["warning"], "Partial");
+    assert_error(&output["lines"][0]);
     for body in [
-        "return {warning:'Partial',lines:[]};",
-        "return {warning:'Partial'};",
+        "return {warning:'Partial',plan:'Invalid'};",
+        "return {warning:'Partial',plan:'Invalid',lines:null};",
+        "return {warning:'Partial',plan:'Invalid',lines:'bad'};",
+        "return {warning:'Partial',plan:'Invalid',lines:[null]};",
     ] {
         let output = probe(&paths, body);
-        assert_eq!(output["warning"], "Partial");
+        assert!(output.get("warning").is_none());
+        assert!(output["plan"].is_null());
         assert_error(&output["lines"][0]);
     }
     let mut provider = plugin(

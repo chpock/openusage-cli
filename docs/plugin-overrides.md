@@ -33,6 +33,7 @@ Override scripts run after plugin code and get `globalThis.__openusage_override`
 - `replaceProbe((ctx, originalProbe) => ...)`
 - `wrapProbe((ctx, previousProbe, originalProbe) => ...)`
 - `resetProbe()`
+- `replacePrepareAccount((ctx, descriptor) => ...)`
 
 ### Discovery helpers (reference)
 
@@ -42,9 +43,9 @@ context (without `ctx.account`). Account descriptors are returned in
 array order; that order is preserved throughout probing and cache
 storage. The function may return a Promise for async discovery.
 
-The core stores only public account identity (`id`, `origin`, optional `name`).
-It never stores credentials, provider-specific metadata, or internal
-discovery fields such as `errorPolicy`.
+The core retains validated routing and preparation metadata, never credentials
+or private JavaScript registries. Internal fields such as `errorPolicy` and
+`preparationRef` are not serialized into public account output.
 
 - `originalDiscoverAccounts` — the original bound function, or `null` if
   the plugin had none. This is a read-only reference; to replace
@@ -52,10 +53,35 @@ discovery fields such as `errorPolicy`.
   [Declarative function overrides](#declarative-function-overrides)
   manifest instead.
 
+### Selected-account preparation
+
+In discovery mode, an optional `prepareAccount(ctx, descriptor)` runs before each
+enabled account's probe in its own persistent instance. It receives a fresh metadata copy from the
+current coordinator discovery. Reread and validate only the selected source,
+rebuild the context-private route, and return its current descriptor. The core
+checks routing identity and `preparationRef` against discovery; coordinator
+metadata remains authoritative for membership, presentation and error policy.
+Changing the physical selector recreates only that account's instance.
+
+Preparation may return a Promise. Invalid, mismatching or throwing preparation
+retires that account, without fallback to another source or to discovery.
+Only an absent method enables the existing account-local discovery fallback;
+a present null, undefined or non-callable property is an error. There are no
+original/wrap/reset preparation helpers. `replacePrepareAccount` installs a
+callback receiving `(ctx, descriptor)`, not an original discovery function.
+
+The maintained native Claustrum path installs fresh, selected-record-only native
+permission metadata before preparation. It copies no credentials and adds no
+JavaScript authorization method. Credential reads still require live server
+permission. Native source failures keep account instances dormant with cleared
+authority and one source-error output; successful empty or disabled selection
+removes them. Discovery-only compatibility adapters keep their existing binding
+behavior.
+
 ### Account context
 
-In discovery mode, each discovered account gets a fresh child context
-inheriting from the base `__openusage_ctx`. Its `ctx.account.id` field
+In discovery mode, each probe receives a fresh child context object inside its
+retained account instance, inheriting from `__openusage_ctx`. Its `ctx.account.id` field
 is immutable and matches the discovered account descriptor. The `origin`
 field is **not** exposed on `ctx.account` — it is a runtime output
 annotation only.
@@ -84,6 +110,10 @@ fields:
   canonicalization when descriptor ids collide.
 - `sourceRef` (optional string) — normalized source hint used for host
   canonicalization when descriptor ids collide.
+- `preparationRef` (optional non-empty string) — private stable physical-source
+  selector used by selected-account preparation. It is excluded from public JSON
+  and canonical ID hashing. It must not contain credentials or depend on account
+  order, name or active status.
 - `originNamespace` (optional string) — additional canonicalization namespace
   (default: `"default"`).
 - `errorPolicy` (optional string) — controls error suppression behavior
@@ -344,12 +374,39 @@ must name a callback available as `globalThis[with]` when the patched function r
 `globalThis.__openusage_override` remains available for normal override helpers such as
 `originalProbe`, `replaceProbe`, `wrapProbe`, and `resetProbe`.
 
+For a correction that must access the original function's private lexical scope,
+`mode: "inline"` accepts an anonymous synchronous ordinary function literal as
+`with`. Its implementation replaces the target declaration in place; no callback
+factory or original private reference is published globally. This is separate
+from named global wrap/replace callbacks.
+
+An `expressions` array can make exact structural replacements inside a named
+function declaration:
+
+```js
+globalThis.__openusage_ast_patch = {
+  expressions: [
+    { target: "probe", match: "Date.now()", with: "ctx.host.time.monotonicMs()", count: 1 },
+  ],
+};
+```
+
+Both expression strings are parsed as JavaScript syntax. The positive literal
+`count` is required; a missing/ambiguous target or a different occurrence count
+fails visibly. Matching excludes nested function scopes and does not recursively
+match inserted replacements. This is not a textual or regex substitution.
+
+`ctx.host.time.monotonicMs()` returns milliseconds from a once-anchored epoch plus
+native monotonic elapsed time. It is for duration throttles, not current UTC:
+wall-clock changes do not affect it. Keep real `Date.now()` for credential expiry,
+HTTP-date interpretation and absolute reset dates.
+
 ## Declarative function overrides
 
 Override scripts may declare function replacements declaratively via
 `globalThis.__openusage_function_overrides`, placed alongside
 `__openusage_ast_patch`. The manifest is processed after override evaluation
-and uses the existing specific discovery override mechanism under the hood.
+and uses the specific discovery/preparation override helpers under the hood.
 
 ```js
 globalThis.__openusage_function_overrides = {
@@ -364,7 +421,7 @@ Invalid descriptors produce a visible error at startup:
 
 | Field    | Allowed values               |
 |----------|------------------------------|
-| `target` | `"discoverAccounts"`         |
+| `target` | `"discoverAccounts"`, `"prepareAccount"` |
 | `mode`   | `"replace"`                  |
 | `with`   | any callable global function |
 
@@ -373,14 +430,14 @@ Invalid descriptors produce a visible error at startup:
 - **Absent manifest** (`null`, `undefined`, or missing): no-op.
 - **Malformed manifest** (missing `functions` field, non-object, non-array):
   fails with a detailed error.
-- **Invalid `target`** (anything other than `"discoverAccounts"`): fails with a
-  visible error.
+- **Invalid `target`** (anything other than `"discoverAccounts"` or `"prepareAccount"`):
+  fails with a visible error.
 - **Invalid `mode`** (anything other than `"replace"`): fails with a visible error.
 - **Missing or non-callable `with` reference**: fails with a visible error.
 
-Each valid entry installs the named `with` function as the `discoverAccounts`
-replacement. The callback receives `(ctx, originalDiscoverAccounts)` — matching
-the existing override contract.
+Each valid entry installs the named `with` function as the selected method's
+replacement. Discovery callbacks receive `(ctx, originalDiscoverAccounts)`;
+preparation callbacks receive `(ctx, descriptor)`.
 
 ## Bundled monetary corrections
 

@@ -497,15 +497,18 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
         .unwrap();
     }
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use openusage_cli::plugin_engine::executor::{
+            PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions,
+        };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = DaemonState::new(
-            plugins,
-            paths.app_data.clone(),
-            "test".into(),
-            Some(paths.overrides.clone()),
-            Some(tx),
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(&paths.app_data, "test")
+                .with_plugin_overrides_dir(Some(paths.overrides.clone()))
+                .with_sandbox(SandboxExecutorOptions::new(&paths.root)),
         )
-        .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
+        .expect("sandboxed plugin executor");
+        let state = DaemonState::new(plugins, executor, Some(tx))
+            .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
         let path = paths.root.join(PI_AUTH);
         let monitor = tokio::spawn(async move {
             for exists in [false, true, false] {

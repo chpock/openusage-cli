@@ -164,7 +164,7 @@ fn auth_sources_missing_default_uses_builtin_sources() {
     assert_eq!(accounts.len(), 3);
     assert_account_calls(&accounts[0], "remote", "opencode", &["remote"]);
     assert_account_calls(&accounts[1], "remote", "opencode", &["remote"]);
-    assert_account_calls(&accounts[2], "local", "native", &["remote", "local"]);
+    assert_account_calls(&accounts[2], "local", "native", &["local"]);
     assert_eq!(
         query_json(&paths, "config", &[])["enabledAuthSources"],
         json!({ "default": ["native", "opencode", "pi", "claustrum"], "alpha": ["opencode"] })
@@ -316,7 +316,11 @@ fn auth_sources_daemon_serves_selected_accounts_and_effective_config() {
         .json()
         .expect("config JSON");
     assert_eq!(runtime["enabledAuthSources"], expected_config);
-    for path in ["/v1/usage", "/v1/usage?refresh=true"] {
+    for (path, calls) in [
+        ("/v1/usage", &["remote"][..]),
+        ("/v1/usage?refresh=true", &["remote", "remote"][..]),
+        ("/v1/usage", &["remote", "remote"][..]),
+    ] {
         let usage: Value = client
             .get(format!("{endpoint}{path}"))
             .send()
@@ -328,7 +332,7 @@ fn auth_sources_daemon_serves_selected_accounts_and_effective_config() {
         let accounts = usage.as_array().expect("usage array");
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0]["providerId"], "alpha");
-        assert_account_calls(&accounts[0], "remote", "opencode", &["remote"]);
+        assert_account_calls(&accounts[0], "remote", "opencode", calls);
     }
     assert_eq!(
         client
@@ -348,7 +352,12 @@ fn auth_sources_daemon_serves_selected_accounts_and_effective_config() {
         .json()
         .expect("probe JSON");
     assert_eq!(probe.as_array().expect("probe array").len(), 1);
-    assert_account_calls(&probe[0], "remote", "opencode", &["remote"]);
+    assert_account_calls(
+        &probe[0],
+        "remote",
+        "opencode",
+        &["remote", "remote", "remote"],
+    );
 
     // A query served by a running daemon reports that daemon's policy.
     let output = Command::new(env!("CARGO_BIN_EXE_openusage-cli"))
@@ -371,6 +380,7 @@ fn auth_sources_daemon_serves_selected_accounts_and_effective_config() {
 
 fn probe_script(script: &str, sources: &[AuthSource]) -> (ProbeResult, Value) {
     let spec = ProviderSpec {
+        shared_fixture: None,
         plugin_id: "test",
         plugin_name: "Test",
         plugin_source: script,
@@ -388,11 +398,36 @@ fn probe_script(script: &str, sources: &[AuthSource]) -> (ProbeResult, Value) {
         run_provider_probe_with_auth_sources(&spec, sources)
     };
     let ProviderOutcome::Probe { result, assertion } = outcome;
-    (result, assertion.expect("post-probe counters"))
+    let observations = assertion.expect("post-probe counters");
+    let provider = &observations.stats.providers["test"];
+    let coordinator_discoveries = provider.coordinator.discovery_calls;
+    let account_discoveries: u64 = provider
+        .accounts
+        .values()
+        .map(|account| account.discovery_calls)
+        .sum();
+    let calls = observations
+        .probes()
+        .flat_map(|probe| {
+            probe.value["calls"]
+                .as_array()
+                .expect("local probe calls")
+                .iter()
+                .cloned()
+        })
+        .collect::<Vec<_>>();
+    let observed = json!({
+        "calls":calls,
+        "discoveryCalls":coordinator_discoveries + account_discoveries,
+        "coordinatorDiscoveryCalls":coordinator_discoveries,
+        "accountDiscoveryCalls":account_discoveries,
+        "instances":observations.instances_json(),
+    });
+    (result, observed)
 }
 
 #[test]
-fn auth_sources_discovery_runs_once_and_only_enabled_accounts_are_probed() {
+fn auth_sources_discovery_runs_per_binding_and_only_enabled_accounts_are_probed() {
     let script = r#"
         globalThis.__openusage_plugin = {
             discoverAccounts() {
@@ -420,7 +455,9 @@ fn auth_sources_discovery_runs_once_and_only_enabled_accounts_are_probed() {
         (&[][..], vec![]),
     ] {
         let (result, observed) = probe_script(script, sources);
-        assert_eq!(observed["discoveryCalls"], 1);
+        assert_eq!(observed["coordinatorDiscoveryCalls"], 1);
+        assert_eq!(observed["accountDiscoveryCalls"], expected.len());
+        assert_eq!(observed["discoveryCalls"], 1 + expected.len());
         assert_eq!(observed["calls"], json!(expected));
         let ids: Vec<&str> = result
             .outputs

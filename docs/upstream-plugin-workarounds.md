@@ -25,6 +25,8 @@ the shared host APIs retain their documented contracts.
 | [CU-003](#cu-003-codex-reset-detail-credentials) | Codex's optional reset-details request can use the pre-refresh token. | Three targeted wrappers inside `codex.js`. | Implemented, regression-tested and independently reviewed. Do **not** remove the whole Codex override. |
 | [CU-004](#cu-004-antigravity-cli-refresh-destination) | Antigravity CLI can read one keychain selector and refresh into another. | Caller-local `wrapProbe` correction in `antigravity-cli.js`. | Implemented, regression-tested and independently reviewed. The file is currently correction-only. |
 | [CU-005](#cu-005-gemini-apps-cookie-profile-selection) | The browser reader can prefer more optional cookies over a valid Gemini session. | `gemini-apps.js`: `readChromeCookies` wrapper consuming separate `readProfiles` results. | Implemented, regression-tested and independently reviewed. The file is currently correction-only. |
+| [CU-006](#cu-006-claude-profile-recovery) | A transient profile failure is memoized for the same token. | `claude.js`: lexical `lookupLivePlan` replacement. | Implemented with real HTTP replay; preserve all authentication and timer corrections. |
+| [CU-007](#cu-007-claude-duration-clocks-and-retry-after-anchor) | Wall-clock rollback extends duration throttles; request latency shortens Retry-After. | `claude.js`: two probe expression replacements plus the existing UTC credential-expiry wrapper. | Implemented with independent-clock and delayed-response replay; preserve profile/authentication corrections. |
 
 An implemented correction is not proof of compatibility for the entire provider
 or vendor update. Planned paths and checks are not completed validation.
@@ -375,6 +377,78 @@ file. Keep the caller regression as candidate-native coverage. The ordinary
 reader and the additive `readProfiles` API are separate contracts; audit other
 consumers before proposing their removal. Record the verified-good revision,
 removal review and integrated checks; none has been established yet.
+
+### CU-006: Claude profile recovery
+
+**Known-bad evidence:** pinned
+[`lookupLivePlan`](https://github.com/barramee27/crossusage/blob/ba1ad530b2148ba4be738332cb102858e9bdcc55/plugins/claude/plugin.js#L675-L691)
+sets `cachedLivePlanTokenKey` before fetching `/api/oauth/profile`. A failed HTTP,
+transport or JSON result can therefore memoize null until the access token
+changes. Persistent sessions expose the failure across later successful usage
+requests; recreating a JavaScript context previously concealed it.
+
+**Local scope:** only the `lookupLivePlan` inline entry in
+[claude.js](../plugin-overrides/claude.js). Its replacement stays in the plugin's
+lexical scope and reuses native profile fetching and formatting. Successful
+profile responses, including a valid response without a plan, remain memoized.
+Failed responses are retried at the next successful live-usage opportunity,
+not on cached-only polls. A profile 429 with a valid Retry-After has its own
+credential-bound duration deadline, anchored after receipt. Profile failures
+remain nonfatal and do not reset usage data or usage backoff.
+
+**Regression:** `tests/claude_persistent_runtime.rs` runs the actual pinned plugin
+and maintained override through the real local HTTP bridge. Profile cases cover
+500, malformed JSON, truncated bodies, missing/zero/malformed Retry-After,
+independent profile/usage deadlines and successful absent-plan caching. Exact
+usage/extra/profile request counters distinguish recovery from cached output;
+credential replacement and ordinary usage/429 controls must also stay green.
+
+```sh
+cargo test --locked --test claude_persistent_runtime
+```
+
+**Remove only when:** with only the `lookupLivePlan` inline correction disabled,
+the candidate native plugin passes those recovery and caching controls without
+recreating its context or resetting handled-error state. Preserve CU-007 and all
+first-party account discovery, selected preparation, auth locking and credential
+refresh/save logic. Remove only this inline entry and its now-unused local
+function state; do not remove the whole Claude override. Record a verified-good
+upstream revision and integrated checks before retirement.
+
+### CU-007: Claude duration clocks and Retry-After anchor
+
+**Known-bad evidence:** pinned
+[`probe`](https://github.com/barramee27/crossusage/blob/ba1ad530b2148ba4be738332cb102858e9bdcc55/plugins/claude/plugin.js#L1191-L1296)
+samples `Date.now()` for interval comparisons and sets `rateLimitedUntilMs` from
+that pre-request sample. A backward UTC adjustment extends retained throttles;
+a slow response consumes part of a newly received Retry-After delay before the
+caller can act on it. Neither behavior requires a permanent wedge or explains
+why a provider imposed a rate limit.
+
+**Local scope:** the two `probe` expression entries in
+[claude.js](../plugin-overrides/claude.js) replace its initial duration-clock read
+and its backoff deadline expression with `ctx.host.time.monotonicMs()`. The
+existing `patchNeedsRefresh` wrapper passes real `Date.now()` to the native
+expiry check; its separate Claustrum refresh-ownership branch is not temporary.
+Real UTC remains authoritative for OAuth expiry, absolute reset dates and
+HTTP-date Retry-After parsing. No global `Date` replacement or whole-probe copy
+is installed.
+
+**Regression:** the actual-plugin HTTP replay above independently controls UTC
+and elapsed time. It checks normal five-minute throttling, optional lookup TTL,
+backward UTC during normal and 429 waits, and elapsed advancement while a 429
+response is being received. Exact HTTP counters prove no early retry and recovery
+at the deadline. OAuth expiry/renewal controls must remain green; a monotonic
+clock must not silently become an expiry timestamp.
+
+**Remove only when:** with just these two expression corrections disabled, the
+candidate native plugin satisfies duration independence and response-anchored
+Retry-After under the same replay. Reassess only the temporary UTC adaptation in
+`patchNeedsRefresh` against the candidate's actual expiry input; retain vault
+refresh ownership and other auth behavior. Preserve CU-006, first-party routes,
+selected preparation and subscriptions. The generic monotonic host API is a
+separate shared contract, not automatically removable with this correction.
+Record the verified-good revision, removal review and integration results.
 
 ## What is not an upstream plugin workaround
 

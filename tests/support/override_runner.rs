@@ -1,28 +1,25 @@
-/// Shared test support for the override lifecycle architecture.
-///
-/// Provides two explicit APIs backed by the production
-/// `override_lifecycle::run_lifecycle` function and `execute_provider_in_context`:
-///
-/// - `run_lifecycle_contract` — lifecycle-contract runner for `tests/override_runner.rs`.
-///   Uses `run_lifecycle` directly with `before_plugin`/`after_lifecycle` hooks.
-///   Returns `LifecycleOutcome` (Json, Loaded, or LifecycleError).
-///
-/// - `run_provider_probe` — provider-probe runner for Codex/Copilot integration tests.
-///   Calls `execute_provider_in_context` (production probe path).
-///   Returns `ProviderOutcome::Probe { result, assertion }`.
-///
-/// Both runners share the same context setup (`setup_quickjs_context`) and
-/// the same JS evaluation/result helper (`eval_and_decode_script`),
-/// eliminating duplicated harness/setup/Promise/JSON/decode logic.
+/// Lifecycle contracts use the canonical initialization primitive directly.
+/// Provider contracts use the production persistent executor with isolated contexts;
+/// only explicitly selected mock external data is shared between instances.
 use openusage_cli::config::{AuthSource, DEFAULT_AUTH_SOURCES};
+use openusage_cli::plugin_engine::executor::{
+    ExecutorStats, InvocationObservation, InvocationStage, PluginExecutor, PluginExecutorConfig,
+    SandboxExecutorOptions,
+};
 use openusage_cli::plugin_engine::manifest::{LoadedPlugin, PluginManifest};
 use openusage_cli::plugin_engine::override_lifecycle::{self, JsError, LifecycleStage};
-use openusage_cli::plugin_engine::runtime::{self as runtime_mod, FileSubscription, ProbeResult};
+use openusage_cli::plugin_engine::runtime::ProbeResult;
 use rquickjs::{Context, Ctx, Runtime};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::cell::Cell;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+
+#[path = "shared_fixture.rs"]
+mod shared_fixture;
+pub use shared_fixture::SharedFixture;
 
 // ═══════════════════════════════════════════════════════════════════════
 // Shared context setup
@@ -293,7 +290,58 @@ pub struct ProviderSpec<'a> {
     pub override_source: Option<&'a str>,
     pub harness: &'a str,
     pub setup: &'a str,
+    pub shared_fixture: Option<SharedFixture>,
     pub assertion: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub struct ProviderAssertion {
+    pub instance_id: u64,
+    pub invocation: InvocationObservation,
+    pub value: Value,
+}
+
+#[derive(Debug)]
+pub struct ProviderAssertions {
+    pub external: Option<Value>,
+    pub instances: Vec<ProviderAssertion>,
+    pub stats: ExecutorStats,
+}
+
+impl ProviderAssertions {
+    pub fn probes(&self) -> impl Iterator<Item = &ProviderAssertion> {
+        self.instances.iter().filter(|observation| {
+            matches!(
+                observation.invocation.stage,
+                InvocationStage::AccountProbe | InvocationStage::LegacyProbe
+            )
+        })
+    }
+
+    pub fn sole_probe(&self) -> &Value {
+        let mut probes = self.probes();
+        let probe = probes.next().expect("one probe observation");
+        assert!(
+            probes.next().is_none(),
+            "expected exactly one probe observation"
+        );
+        &probe.value
+    }
+
+    pub fn instances_json(&self) -> Value {
+        json!(
+            self.instances
+                .iter()
+                .map(|observation| json!({
+                    "instanceId":observation.instance_id,
+                    "role":format!("{:?}", observation.invocation.role),
+                    "stage":format!("{:?}", observation.invocation.stage),
+                    "probeId":observation.invocation.routing_key.as_ref().map(|key| &key.probe_id),
+                    "value":observation.value,
+                }))
+                .collect::<Vec<_>>()
+        )
+    }
 }
 
 /// Outcome of running a `ProviderSpec`.
@@ -301,16 +349,11 @@ pub struct ProviderSpec<'a> {
 pub enum ProviderOutcome {
     Probe {
         result: ProbeResult,
-        assertion: Result<Value, JsError>,
+        assertion: Result<ProviderAssertions, JsError>,
     },
 }
 
-/// Run a provider probe test through `execute_provider_in_context`.
-///
-/// Steps:
-/// 1. before_plugin hook (harness → setup) passed to `run_lifecycle`
-/// 2. Creates a minimal `LoadedPlugin` and calls `execute_provider_in_context`
-/// 3. Optional post-probe assertion JS evaluated after probing
+/// Run a provider round using the same isolated-session orchestration as the daemon.
 pub fn run_provider_probe(spec: &ProviderSpec<'_>) -> ProviderOutcome {
     run_provider_probe_with_auth_sources(spec, DEFAULT_AUTH_SOURCES)
 }
@@ -326,70 +369,123 @@ pub fn run_provider_probe_with_auth_sources(
         spec.plugin_name
     };
 
-    let (_, ctx) = match setup_quickjs_context() {
-        Ok(pair) => pair,
-        Err(_) => {
-            return ProviderOutcome::Probe {
-                result: ProbeResult {
-                    outputs: Vec::new(),
-                    subscriptions: Vec::new(),
-                },
-                assertion: Err(JsError::new(
-                    LifecycleStage::Runtime,
-                    "quickjs context setup failed".to_string(),
-                )),
+    let root = tempfile::tempdir().expect("provider sandbox root");
+    let harness = spec.harness.to_string();
+    let setup = spec.setup.to_string();
+    let assertion_script = spec.assertion.map(str::to_string);
+    let shared_before = spec.shared_fixture.clone();
+    let shared_after = spec.shared_fixture.clone();
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&observations);
+    let next_instance = AtomicU64::new(1);
+    let mut sandbox = SandboxExecutorOptions::new(root.path())
+        .with_before_plugin(Arc::new(move |ctx| {
+            let instance_id = next_instance.fetch_add(1, Ordering::SeqCst);
+            ctx.globals()
+                .set("__fixture_instance_id", instance_id)
+                .map_err(|error| error.to_string())?;
+            if shared_before.is_some() {
+                ctx.eval::<(), _>(shared_fixture::BRIDGE)
+                    .map_err(|error| error.to_string())?;
+            }
+            make_before_hook(&harness, &setup)(ctx)
+                .map_err(|error| format!("{:?}: {}", error.stage, error.message))?;
+            if let Some(fixture) = &shared_before {
+                if !fixture.is_initialized() {
+                    fixture.initialize_from_setup(ctx)?;
+                }
+                fixture.attach(ctx, instance_id)?;
+            }
+            Ok(())
+        }))
+        .with_after_invocation(Arc::new(move |ctx, invocation| {
+            let Some(script) = &assertion_script else {
+                return Ok(());
             };
-        }
+            let instance_id = ctx
+                .globals()
+                .get("__fixture_instance_id")
+                .map_err(|error| format!("fixture instance identity missing: {error}"))?;
+            let value = if let Some(fixture) = &shared_after {
+                fixture
+                    .prepare_assertion(ctx)
+                    .map_err(|error| JsError::new(LifecycleStage::Execution, error))
+            } else {
+                Ok(())
+            }
+            .and_then(|()| match eval_and_decode_script(ctx, script) {
+                ScriptResult::Json(value) => Ok(value),
+                ScriptResult::ExecutionError(error) | ScriptResult::DecodeError(error) => {
+                    Err(error)
+                }
+            });
+            captured
+                .lock()
+                .unwrap()
+                .push(value.map(|value| ProviderAssertion {
+                    instance_id,
+                    invocation: invocation.clone(),
+                    value,
+                }));
+            Ok(())
+        }));
+    if let Some(source) = spec.override_source {
+        sandbox = sandbox.with_inline_override(spec.plugin_id, source);
+    }
+    let executor =
+        PluginExecutor::spawn(PluginExecutorConfig::new(root.path(), "test").with_sandbox(sandbox))
+            .expect("provider executor");
+    let plugin = LoadedPlugin {
+        manifest: PluginManifest {
+            schema_version: 1,
+            id: spec.plugin_id.to_string(),
+            name: display_name.to_string(),
+            version: "0.0.0".to_string(),
+            entry: "plugin.js".to_string(),
+            icon: "icon.svg".to_string(),
+            brand_color: None,
+            lines: vec![],
+            links: vec![],
+        },
+        plugin_dir: root.path().into(),
+        entry_script: spec.plugin_source.to_string(),
+        icon_data_url: "data:image/svg+xml;base64,".to_string(),
     };
-
-    ctx.with(|ctx| {
-        let before_fn = make_before_hook(spec.harness, spec.setup);
-
-        // Create a minimal LoadedPlugin fixture
-        let plugin = LoadedPlugin {
-            manifest: PluginManifest {
-                schema_version: 1,
-                id: spec.plugin_id.to_string(),
-                name: display_name.to_string(),
-                version: "0.0.0".to_string(),
-                entry: "plugin.js".to_string(),
-                icon: "icon.svg".to_string(),
-                brand_color: None,
-                lines: vec![],
-                links: vec![],
-            },
-            plugin_dir: PathBuf::from("."),
-            entry_script: spec.plugin_source.to_string(),
-            icon_data_url: "data:image/svg+xml;base64,".to_string(),
-        };
-
-        let subs: Arc<std::sync::Mutex<Vec<FileSubscription>>> =
-            Arc::new(std::sync::Mutex::new(Vec::new()));
-
-        // Call execute_provider_in_context with hooks
-        let result = runtime_mod::execute_provider_in_context(
-            &ctx,
-            &plugin,
-            spec.override_source,
-            &subs,
-            auth_sources,
-            Some(&before_fn),
-            None,
-        );
-
-        // Post-probe assertion — use the shared eval/decode helper
-        let assertion: Result<Value, JsError> = match spec.assertion {
-            Some(js) => match eval_and_decode_script(&ctx, js) {
-                ScriptResult::Json(val) => Ok(val),
-                ScriptResult::ExecutionError(err) => Err(err),
-                ScriptResult::DecodeError(err) => Err(err),
-            },
-            None => Err(JsError::new(
-                LifecycleStage::Execution,
-                "no assertion script provided".to_string(),
-            )),
-        };
-
-        ProviderOutcome::Probe { result, assertion }
-    })
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let result = runtime
+        .block_on(executor.refresh(plugin, auth_sources.to_vec()))
+        .expect("provider executor round");
+    let stats = runtime
+        .block_on(executor.stats())
+        .expect("provider executor statistics");
+    runtime
+        .block_on(executor.close())
+        .expect("provider executor close");
+    let instances = std::mem::take(&mut *observations.lock().unwrap())
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>();
+    let assertion = if spec.assertion.is_none() {
+        Err(JsError::new(
+            LifecycleStage::Execution,
+            "no assertion script provided",
+        ))
+    } else {
+        instances.and_then(|instances| {
+            let external = spec
+                .shared_fixture
+                .as_ref()
+                .map(SharedFixture::snapshot)
+                .transpose()
+                .map_err(|error| JsError::new(LifecycleStage::Execution, error))?;
+            Ok(ProviderAssertions {
+                external,
+                instances,
+                stats,
+            })
+        })
+    };
+    ProviderOutcome::Probe { result, assertion }
 }

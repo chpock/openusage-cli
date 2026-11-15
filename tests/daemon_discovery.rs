@@ -1400,3 +1400,339 @@ fn daemon_probe_free_systemd_restart_keeps_reloading_ready_watchdog_and_stopping
         fs::read_to_string(home.join("daemon.log")).expect("read lifecycle log")
     );
 }
+
+fn hold_incomplete_probe_body(endpoint: &str) -> std::net::TcpStream {
+    use std::io::{Read, Write};
+    let authority = endpoint
+        .strip_prefix("http://")
+        .expect("local HTTP endpoint");
+    let mut stream = std::net::TcpStream::connect(authority).expect("open incomplete probe");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(stream,"POST /v1/probe HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: 1000\r\nExpect: 100-continue\r\n\r\n").unwrap();
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream
+            .read_exact(&mut byte)
+            .expect("server must start reading the body");
+        response.push(byte[0]);
+        assert!(response.len() < 4096, "unexpected interim response");
+    }
+    assert!(
+        response.starts_with(b"HTTP/1.1 100 Continue"),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
+    stream.write_all(b"{\"pluginIds\":").unwrap();
+    stream.flush().unwrap();
+    stream
+}
+
+fn incomplete_http_body_lifecycle_case(restart: bool) {
+    let temp = tempfile::tempdir().expect("bounded HTTP drain fixture");
+    let home = temp.path().join("home");
+    let app_data = temp.path().join("app-data");
+    let mut daemon = spawn_probe_free_lifecycle_daemon(&home, &app_data, "standalone", None);
+    let endpoint_path = app_data
+        .join(RUNTIME_DIR_NAME)
+        .join(DAEMON_ENDPOINT_FILE_NAME);
+    wait_for_endpoint_file(&endpoint_path, daemon.child_mut());
+    let endpoint = read_endpoint_url(&endpoint_path);
+    wait_for_health_ok(&endpoint, daemon.child_mut());
+    let held_body = hold_incomplete_probe_body(&endpoint);
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        let _ = events_tx.send(event);
+    })
+    .unwrap();
+    watcher
+        .watch(endpoint_path.parent().unwrap(), RecursiveMode::NonRecursive)
+        .unwrap();
+    let started = Instant::now();
+    let response = reqwest::blocking::Client::new()
+        .post(format!(
+            "{endpoint}/v1/{}",
+            if restart { "restart" } else { "shutdown" }
+        ))
+        .send()
+        .expect("request lifecycle change with an incomplete body still held");
+    assert!(response.status().is_success());
+    drop(response);
+    if restart {
+        wait_for_endpoint_publication(&endpoint_path, &events_rx);
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "restart exceeded its five-second drain plus startup margin"
+        );
+        let endpoint = read_endpoint_url(&endpoint_path);
+        wait_for_health_ok(&endpoint, daemon.child_mut());
+        shutdown_daemon_via_http(&endpoint);
+    }
+    wait_for_process_exit_success(daemon.child_mut());
+    if !restart {
+        assert!(
+            started.elapsed() < Duration::from_secs(8),
+            "stop exceeded its five-second drain plus scheduling margin"
+        );
+    }
+    daemon.terminated = true;
+    assert!(!endpoint_path.exists());
+    let log = fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("five seconds"),
+        "the held body must exercise the actual drain deadline: {log}"
+    );
+    drop(held_body);
+}
+
+#[test]
+fn daemon_stop_bounds_incomplete_http_body_drain() {
+    incomplete_http_body_lifecycle_case(false);
+}
+
+#[test]
+fn daemon_restart_reexecutes_while_incomplete_http_body_is_held() {
+    incomplete_http_body_lifecycle_case(true);
+}
+
+fn spawn_synthetic_lifecycle_daemon(
+    home: &Path,
+    app_data: &Path,
+    script: &str,
+    override_source: &str,
+) -> DaemonProcess {
+    let plugins = home.join("plugins");
+    let plugin = plugins.join("drain-fixture");
+    let overrides = home.join("overrides");
+    fs::create_dir_all(&plugin).unwrap();
+    fs::create_dir_all(&overrides).unwrap();
+    fs::create_dir_all(app_data).unwrap();
+    fs::write(plugin.join("plugin.json"),serde_json::json!({
+        "schemaVersion":1,"id":"drain-fixture","name":"Synthetic lifecycle fixture","version":"1",
+        "entry":"plugin.js","icon":"icon.svg","lines":[]
+    }).to_string()).unwrap();
+    fs::write(plugin.join("plugin.js"), script).unwrap();
+    fs::write(
+        plugin.join("icon.svg"),
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
+    )
+    .unwrap();
+    fs::write(overrides.join("drain-fixture.js"), override_source).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_openusage-cli"));
+    command
+        .args([
+            "run-daemon",
+            "--daemon-child",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--refresh-interval-secs",
+            "0",
+            "--enabled-plugins",
+            "drain-fixture",
+            "--enabled-auth-sources",
+            "{default: [native]}",
+            "--log-level",
+            "debug",
+            "--service-mode",
+            "standalone",
+        ])
+        .arg("--plugins-dir")
+        .arg(plugins)
+        .arg("--plugin-overrides-dir")
+        .arg(overrides)
+        .arg("--app-data-dir")
+        .arg(app_data)
+        .env_clear()
+        .env("HOME", home)
+        .env("CODEX_HOME", home.join(".codex"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(home.join("daemon.log")).unwrap());
+    for (name, relative) in [
+        ("XDG_CONFIG_HOME", ".config"),
+        ("XDG_DATA_HOME", ".local/share"),
+        ("XDG_CACHE_HOME", ".cache"),
+        ("XDG_STATE_HOME", ".local/state"),
+        ("XDG_RUNTIME_DIR", ".run"),
+        ("TMPDIR", "tmp"),
+        ("TEMPDIR", "tmp"),
+    ] {
+        let path = home.join(relative);
+        fs::create_dir_all(&path).unwrap();
+        command.env(name, path);
+    }
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    DaemonProcess {
+        child: command.spawn().expect("start synthetic lifecycle daemon"),
+        terminated: false,
+    }
+}
+
+fn blocked_native_probe_lifecycle_case(restart: bool) {
+    use std::io::Read;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let app_data = temp.path().join("app-data");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let script = format!(
+        r#"
+        var probes = 0;
+        globalThis.__openusage_plugin = {{ probe(ctx) {{
+            if (++probes === 2) ctx.host.http.request({{method:'GET',url:{url},timeoutMs:60000}});
+            return {{lines:[{{type:'text',label:'Probe',value:String(probes)}}]}};
+        }} }};
+    "#,
+        url = serde_json::json!(format!("http://{}/held", listener.local_addr().unwrap()))
+    );
+    let mut daemon = spawn_synthetic_lifecycle_daemon(&home, &app_data, &script, "");
+    let endpoint_path = home
+        .join(".run")
+        .join("openusage-cli")
+        .join(RUNTIME_DIR_NAME)
+        .join(DAEMON_ENDPOINT_FILE_NAME);
+    let startup = Instant::now() + STARTUP_TIMEOUT;
+    while !endpoint_path.exists() {
+        assert_process_still_running(daemon.child_mut());
+        assert!(
+            Instant::now() < startup,
+            "synthetic daemon startup stalled: {}",
+            fs::read_to_string(home.join("daemon.log")).unwrap()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    let endpoint = read_endpoint_url(&endpoint_path);
+    wait_for_health_ok(&endpoint, daemon.child_mut());
+    let request_url = format!("{endpoint}/v1/usage?refresh=true");
+    let caller = thread::spawn(move || {
+        reqwest::blocking::Client::builder()
+            .timeout(STARTUP_TIMEOUT)
+            .build()
+            .unwrap()
+            .get(request_url)
+            .send()
+    });
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let mut held = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "owner never entered the synthetic HTTP operation"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("synthetic accept failed: {error}"),
+        }
+    };
+    held.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        held.read_exact(&mut byte).unwrap();
+        request.push(byte[0]);
+    }
+    assert!(request.starts_with(b"GET /held HTTP/1.1"));
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        let _ = events_tx.send(event);
+    })
+    .unwrap();
+    watcher
+        .watch(endpoint_path.parent().unwrap(), RecursiveMode::NonRecursive)
+        .unwrap();
+    let started = Instant::now();
+    let response = reqwest::blocking::Client::new()
+        .post(format!(
+            "{endpoint}/v1/{}",
+            if restart { "restart" } else { "shutdown" }
+        ))
+        .send()
+        .unwrap();
+    assert!(response.status().is_success());
+    drop(response);
+    if restart {
+        wait_for_endpoint_publication(&endpoint_path, &events_rx);
+        assert!(started.elapsed() < Duration::from_secs(8));
+        let endpoint = read_endpoint_url(&endpoint_path);
+        wait_for_health_ok(&endpoint, daemon.child_mut());
+        shutdown_daemon_via_http(&endpoint);
+    }
+    wait_for_process_exit_success(daemon.child_mut());
+    if !restart {
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+    daemon.terminated = true;
+    let response = caller
+        .join()
+        .unwrap()
+        .expect("the refresh waiter should be released before owner interruption");
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    drop(response);
+    let mut byte = [0];
+    match held.read(&mut byte) {
+        Ok(0) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+        result => panic!(
+            "process completion must interrupt the held native socket without a server response: {result:?}"
+        ),
+    }
+    assert!(
+        fs::read_to_string(home.join("daemon.log"))
+            .unwrap()
+            .contains("five seconds")
+    );
+}
+
+#[test]
+fn daemon_stop_interrupts_unfinished_native_probe_after_the_drain_deadline() {
+    blocked_native_probe_lifecycle_case(false);
+}
+
+#[test]
+fn daemon_restart_reexecutes_with_unfinished_native_probe() {
+    blocked_native_probe_lifecycle_case(true);
+}
+
+#[test]
+fn daemon_owner_panic_exits_unsuccessfully_with_a_visible_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let app_data = temp.path().join("app-data");
+    let mut daemon = spawn_synthetic_lifecycle_daemon(
+        &home,
+        &app_data,
+        "globalThis.__openusage_plugin = {probe(){return {lines:[]};}};",
+        "globalThis.__openusage_function_overrides = {functions:new Array(2147483648)};",
+    );
+    let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+    let status = loop {
+        if let Some(status) = daemon.child_mut().try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fatal owner failure did not terminate the actual executable"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    daemon.terminated = true;
+    assert!(
+        !status.success(),
+        "owner panic must not be reported as normal completion"
+    );
+    let log = fs::read_to_string(home.join("daemon.log")).unwrap();
+    assert!(
+        log.contains("plugin executor") && log.contains("WorkerPanicked"),
+        "missing visible fatal executor error: {log}"
+    );
+}

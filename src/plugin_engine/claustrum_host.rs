@@ -6,10 +6,71 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+#[derive(Clone)]
 struct Binding {
     token_file: PathBuf,
     connection_files: Vec<PathBuf>,
     credential_ids: HashSet<String>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct DiscoverySnapshot {
+    binding: Option<Binding>,
+    failure: Option<String>,
+}
+
+impl DiscoverySnapshot {
+    pub(super) fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct ContextState {
+    binding: Rc<RefCell<Option<Binding>>>,
+    snapshot: Rc<RefCell<Option<DiscoverySnapshot>>>,
+    selection: Rc<RefCell<Option<String>>>,
+}
+
+impl ContextState {
+    pub(super) fn reset_round(&self) {
+        self.clear_authority();
+        *self.snapshot.borrow_mut() = None;
+        *self.selection.borrow_mut() = None;
+    }
+
+    pub(super) fn clear_authority(&self) {
+        *self.binding.borrow_mut() = None;
+    }
+
+    pub(super) fn snapshot(&self) -> Option<DiscoverySnapshot> {
+        self.snapshot.borrow().clone()
+    }
+
+    pub(super) fn prepare_selected(
+        &self,
+        snapshot: &DiscoverySnapshot,
+        selected_id: Option<&str>,
+    ) -> Result<(), String> {
+        self.clear_authority();
+        let selected_id = selected_id.ok_or_else(|| {
+            "Claustrum preparation requires its selected credential ID".to_string()
+        })?;
+        *self.selection.borrow_mut() = Some(selected_id.to_string());
+        let bound = snapshot
+            .binding
+            .as_ref()
+            .filter(|bound| bound.credential_ids.contains(selected_id))
+            .ok_or_else(|| {
+                "Claustrum selected credential was not discovered for this provider".to_string()
+            })?;
+        *self.binding.borrow_mut() = Some(Binding {
+            token_file: bound.token_file.clone(),
+            connection_files: bound.connection_files.clone(),
+            credential_ids: HashSet::from([selected_id.to_string()]),
+        });
+        Ok(())
+    }
 }
 
 fn subscribe(ctx: &Ctx<'_>, path: &std::path::Path) -> rquickjs::Result<()> {
@@ -29,60 +90,95 @@ pub(super) fn inject<'js>(
     host: &Object<'js>,
     plugin_id: &str,
     policy: FilesystemPolicy,
-) -> rquickjs::Result<()> {
+) -> rquickjs::Result<Option<ContextState>> {
     if !["claude", "codex", "openrouter"].contains(&plugin_id) {
-        return Ok(());
+        return Ok(None);
     }
     let bridge = Object::new(ctx.clone())?;
-    let binding: Rc<RefCell<Option<Binding>>> = Rc::new(RefCell::new(None));
+    let state = ContextState::default();
+    let binding = Rc::clone(&state.binding);
     bridge.set(
         "discoverAccounts",
         Function::new(ctx.clone(), {
             let binding = Rc::clone(&binding);
+            let snapshot = Rc::clone(&state.snapshot);
+            let selection = Rc::clone(&state.selection);
             let plugin_id = plugin_id.to_owned();
             let policy = policy.clone();
             move |ctx: Ctx<'_>| -> rquickjs::Result<String> {
                 *binding.borrow_mut() = None;
-                let token_file = claustrum::token_path().map_err(|error| failure(&ctx, error))?;
-                subscribe(&ctx, &token_file)?;
-                let token_file = policy
-                    .resolve(&token_file.to_string_lossy(), FilesystemOperation::Exists)
-                    .map_err(|error| failure(&ctx, error))?;
-                match std::fs::symlink_metadata(&token_file) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok("[]".into());
+                let result = (|| -> rquickjs::Result<(String, Option<Binding>)> {
+                    let token_file =
+                        claustrum::token_path().map_err(|error| failure(&ctx, error))?;
+                    subscribe(&ctx, &token_file)?;
+                    let token_file = policy
+                        .resolve(&token_file.to_string_lossy(), FilesystemOperation::Exists)
+                        .map_err(|error| failure(&ctx, error))?;
+                    match std::fs::symlink_metadata(&token_file) {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(("[]".into(), None));
+                        }
+                        Err(_) => {
+                            return Err(failure(
+                                &ctx,
+                                "Failed to inspect Claustrum enrollment file.",
+                            ));
+                        }
                     }
-                    Err(_) => {
-                        return Err(failure(
-                            &ctx,
-                            "Failed to inspect Claustrum enrollment file.",
-                        ));
+                    let connection_files = claustrum::connection_candidates()
+                        .map_err(|error| failure(&ctx, error))?
+                        .into_iter()
+                        .map(|path| {
+                            subscribe(&ctx, &path)?;
+                            policy
+                                .resolve(&path.to_string_lossy(), FilesystemOperation::Exists)
+                                .map_err(|error| failure(&ctx, error))
+                        })
+                        .collect::<rquickjs::Result<Vec<_>>>()?;
+                    let accounts = claustrum::discover(&plugin_id, &token_file, &connection_files)
+                        .map_err(|error| failure(&ctx, error))?;
+                    let serialized = serde_json::to_string(&accounts)
+                        .map_err(|_| failure(&ctx, "Failed to encode Claustrum accounts."))?;
+                    Ok((
+                        serialized,
+                        Some(Binding {
+                            token_file,
+                            connection_files,
+                            credential_ids: accounts
+                                .into_iter()
+                                .map(|account| account.credential_id)
+                                .collect(),
+                        }),
+                    ))
+                })();
+                match result {
+                    Ok((serialized, mut current)) => {
+                        if let Some(selected) = selection.borrow().as_deref()
+                            && let Some(bound) = current.as_mut()
+                        {
+                            bound.credential_ids.retain(|id| id == selected);
+                        }
+                        *snapshot.borrow_mut() = Some(DiscoverySnapshot {
+                            binding: current.clone(),
+                            failure: None,
+                        });
+                        *binding.borrow_mut() = current;
+                        Ok(serialized)
+                    }
+                    Err(error) => {
+                        let message = if matches!(error, rquickjs::Error::Exception) {
+                            super::runtime::extract_error_string(&ctx)
+                        } else {
+                            error.to_string()
+                        };
+                        *snapshot.borrow_mut() = Some(DiscoverySnapshot {
+                            binding: None,
+                            failure: Some(message.clone()),
+                        });
+                        Err(failure(&ctx, message))
                     }
                 }
-                let connection_files = claustrum::connection_candidates()
-                    .map_err(|error| failure(&ctx, error))?
-                    .into_iter()
-                    .map(|path| {
-                        subscribe(&ctx, &path)?;
-                        policy
-                            .resolve(&path.to_string_lossy(), FilesystemOperation::Exists)
-                            .map_err(|error| failure(&ctx, error))
-                    })
-                    .collect::<rquickjs::Result<Vec<_>>>()?;
-                let accounts = claustrum::discover(&plugin_id, &token_file, &connection_files)
-                    .map_err(|error| failure(&ctx, error))?;
-                let serialized = serde_json::to_string(&accounts)
-                    .map_err(|_| failure(&ctx, "Failed to encode Claustrum accounts."))?;
-                *binding.borrow_mut() = Some(Binding {
-                    token_file,
-                    connection_files,
-                    credential_ids: accounts
-                        .into_iter()
-                        .map(|account| account.credential_id)
-                        .collect(),
-                });
-                Ok(serialized)
             }
         })?,
     )?;
@@ -132,7 +228,8 @@ pub(super) fn inject<'js>(
             }
         })?,
     )?;
-    host.set("claustrum", bridge)
+    host.set("claustrum", bridge)?;
+    Ok(Some(state))
 }
 
 fn authorized_binding<'a>(

@@ -543,9 +543,12 @@ pub fn inject_host_api<'js>(
         app_version,
         subscription_collector,
         FilesystemPolicy::Unrestricted,
+        None,
     )
+    .map(|_| ())
 }
 
+#[cfg(test)]
 pub(crate) fn inject_host_api_in_sandbox<'js>(
     ctx: &Ctx<'js>,
     plugin_id: &str,
@@ -563,6 +566,33 @@ pub(crate) fn inject_host_api_in_sandbox<'js>(
         app_version,
         subscription_collector,
         policy,
+        None,
+    )
+    .map(|_| ())
+}
+
+pub(super) fn inject_host_api_for_executor<'js>(
+    ctx: &Ctx<'js>,
+    plugin_id: &str,
+    app_data_dir: &Path,
+    app_version: &str,
+    subscription_collector: Arc<std::sync::Mutex<Vec<crate::restart_watcher::FileSubscription>>>,
+    sandbox_root: Option<&Path>,
+    now_ms: Option<super::executor::UnixMillisClock>,
+) -> rquickjs::Result<Option<super::claustrum_host::ContextState>> {
+    let policy = match sandbox_root {
+        Some(root) => FilesystemPolicy::sandbox(root)
+            .map_err(|err| Exception::throw_message(ctx, &err.to_string()))?,
+        None => FilesystemPolicy::Unrestricted,
+    };
+    inject_host_api_with_filesystem_policy(
+        ctx,
+        plugin_id,
+        app_data_dir,
+        app_version,
+        subscription_collector,
+        policy,
+        now_ms,
     )
 }
 
@@ -573,11 +603,12 @@ fn inject_host_api_with_filesystem_policy<'js>(
     app_version: &str,
     subscription_collector: Arc<std::sync::Mutex<Vec<crate::restart_watcher::FileSubscription>>>,
     filesystem_policy: FilesystemPolicy,
-) -> rquickjs::Result<()> {
+    now_ms: Option<super::executor::UnixMillisClock>,
+) -> rquickjs::Result<Option<super::claustrum_host::ContextState>> {
     let globals = ctx.globals();
     let probe_ctx = Object::new(ctx.clone())?;
 
-    probe_ctx.set("nowIso", iso_now())?;
+    probe_ctx.set("nowIso", iso_now(now_ms.as_deref()))?;
 
     let app_obj = Object::new(ctx.clone())?;
     app_obj.set("version", app_version)?;
@@ -599,6 +630,7 @@ fn inject_host_api_with_filesystem_policy<'js>(
 
     let host = Object::new(ctx.clone())?;
     let sandboxed = matches!(filesystem_policy, FilesystemPolicy::Sandbox { .. });
+    inject_time(ctx, &host)?;
     inject_log(ctx, &host, plugin_id)?;
     inject_fs(
         ctx,
@@ -610,7 +642,8 @@ fn inject_host_api_with_filesystem_policy<'js>(
     super::chromium_cookies::inject(ctx, &host, filesystem_policy.clone())?;
     inject_env(ctx, &host, plugin_id)?;
     inject_http(ctx, &host, plugin_id)?;
-    super::claustrum_host::inject(ctx, &host, plugin_id, filesystem_policy.clone())?;
+    let claustrum =
+        super::claustrum_host::inject(ctx, &host, plugin_id, filesystem_policy.clone())?;
     inject_local_logs(ctx, &host, filesystem_policy.clone())?;
     super::cursor_remote::inject(
         ctx,
@@ -634,7 +667,21 @@ fn inject_host_api_with_filesystem_policy<'js>(
     probe_ctx.set("host", host)?;
     globals.set("__openusage_ctx", probe_ctx)?;
 
-    Ok(())
+    Ok(claustrum)
+}
+
+fn inject_time<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> rquickjs::Result<()> {
+    let time = Object::new(ctx.clone())?;
+    // Epoch anchoring preserves plugins' zero-timestamp sentinels without following UTC changes.
+    let epoch_ms = chrono::Utc::now().timestamp_millis() as f64;
+    let origin = std::time::Instant::now();
+    time.set(
+        "monotonicMs",
+        Function::new(ctx.clone(), move || {
+            epoch_ms + origin.elapsed().as_secs_f64() * 1000.0
+        })?,
+    )?;
+    host.set("time", time)
 }
 
 fn inject_local_logs<'js>(
@@ -838,6 +885,60 @@ pub(super) enum FilesystemOperation {
     Subscribe,
 }
 
+fn subscription_for_path(
+    path: &str,
+    policy: &FilesystemPolicy,
+) -> Option<crate::restart_watcher::FileSubscription> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = policy
+        .resolve(trimmed, FilesystemOperation::Subscribe)
+        .ok()?;
+    if resolved.as_os_str().is_empty() || resolved.parent().is_none() {
+        return None;
+    }
+    Some(crate::restart_watcher::FileSubscription {
+        existed_at_declaration: resolved.exists(),
+        path: resolved,
+    })
+}
+
+fn record_subscription(
+    path: &str,
+    policy: &FilesystemPolicy,
+    collector: &Arc<std::sync::Mutex<Vec<crate::restart_watcher::FileSubscription>>>,
+) -> bool {
+    let Some(subscription) = subscription_for_path(path, policy) else {
+        return false;
+    };
+    let mut subscriptions = collector.lock().unwrap();
+    if !subscriptions
+        .iter()
+        .any(|existing| existing.path == subscription.path)
+    {
+        subscriptions.push(subscription);
+    }
+    true
+}
+
+pub(super) fn redeclare_file_subscriptions(
+    subscriptions: &[crate::restart_watcher::FileSubscription],
+    collector: &Arc<std::sync::Mutex<Vec<crate::restart_watcher::FileSubscription>>>,
+    sandbox_root: Option<&Path>,
+) -> Result<(), String> {
+    let policy = match sandbox_root {
+        Some(root) => FilesystemPolicy::sandbox(root).map_err(|error| error.to_string())?,
+        None => FilesystemPolicy::Unrestricted,
+    };
+    for subscription in subscriptions {
+        let path = subscription.path.to_string_lossy();
+        record_subscription(&path, &policy, collector);
+    }
+    Ok(())
+}
+
 fn inject_fs<'js>(
     ctx: &Ctx<'js>,
     host: &Object<'js>,
@@ -1026,28 +1127,7 @@ fn inject_fs<'js>(
     fs_obj.set(
         "subscribeFile",
         Function::new(ctx.clone(), move |path: String| -> bool {
-            let trimmed = path.trim();
-            if trimmed.is_empty() {
-                return false;
-            }
-            let Ok(pb) = policy.resolve(trimmed, FilesystemOperation::Subscribe) else {
-                return false;
-            };
-            if pb.as_os_str().is_empty() || pb.parent().is_none() {
-                return false;
-            }
-            let existed = pb.exists();
-            let mut subs = collector.lock().unwrap();
-            if !subs
-                .iter()
-                .any(|s: &crate::restart_watcher::FileSubscription| s.path == pb)
-            {
-                subs.push(crate::restart_watcher::FileSubscription {
-                    path: pb,
-                    existed_at_declaration: existed,
-                });
-            }
-            true
+            record_subscription(&path, &policy, &collector)
         })?,
     )?;
 
@@ -3210,13 +3290,27 @@ fn inject_sqlite<'js>(
     Ok(())
 }
 
-fn iso_now() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
+fn iso_now(now_ms: Option<&(dyn Fn() -> i64 + Send + Sync)>) -> String {
+    let now = match now_ms {
+        Some(clock) => {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(clock()) * 1_000_000)
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+        }
+        None => time::OffsetDateTime::now_utc(),
+    };
+    now.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|err| {
             log::error!("nowIso format failed: {}", err);
             "1970-01-01T00:00:00Z".to_string()
         })
+}
+
+pub(super) fn update_now_iso(
+    ctx: &Ctx<'_>,
+    now_ms: Option<&super::executor::UnixMillisClock>,
+) -> rquickjs::Result<()> {
+    let probe_ctx: Object = ctx.globals().get("__openusage_ctx")?;
+    probe_ctx.set("nowIso", iso_now(now_ms.map(Arc::as_ref)))
 }
 
 fn expand_path(path: &str) -> String {
@@ -5213,10 +5307,15 @@ exit 0"#,
     fn ccusage_binding_real_runner_utilities_builders_and_output_parser() {
         use crate::config::AuthSource;
         use crate::plugin_engine::{
+            executor::{self, PluginExecutorConfig, SandboxExecutorOptions},
             manifest::{LoadedPlugin, PluginManifest},
-            runtime,
         };
-        let root = tempfile::tempdir().unwrap();
+        let Some(paths) = crate::hermetic::enter(
+            "plugin_engine::host_api::tests::ccusage_binding_real_runner_utilities_builders_and_output_parser",
+        ) else {
+            return;
+        };
+        let root = tempfile::tempdir_in(paths.root).unwrap();
         let program = ccusage_fake_runner(
             root.path(),
             r#"
@@ -5245,37 +5344,64 @@ printf 'Saved lockfile\n[{"date":"2026-10-20","totalTokens":%s,"totalCost":0.5,"
             let rt = Runtime::new().unwrap();
             let context = Context::full(&rt).unwrap();
             context.with(|ctx| {
-                let host = Object::new(ctx.clone()).unwrap();
-                let probe = Object::new(ctx.clone()).unwrap();
-                probe.set("host", host.clone()).unwrap();
-                ctx.globals().set("__openusage_ctx", probe).unwrap();
-                let program = program.clone();
-                // Only executable discovery is replaced; query, process I/O and parsing are real.
-                inject_ccusage_with_runners(&ctx, &host, namespace, move || vec![(CcusageRunnerKind::Bunx, program.clone())]).unwrap();
-                patch_ccusage_wrapper(&ctx).unwrap();
-                inject_utils(&ctx).unwrap();
-                let value: String = ctx.eval("JSON.stringify(__openusage_ctx.host.ccusage.query())").unwrap();
-                let value: serde_json::Value = serde_json::from_str(&value).unwrap();
-                assert_eq!(value, serde_json::json!({"status":"ok","data":{"daily":[{"date":"2026-10-20","totalTokens":tokens,"totalCost":0.5,"models":{"model-a":{"totalTokens":tokens}},"modelBreakdowns":[{"modelName":"model-a","totalTokens":tokens}]}]}}));
-                let plugin = LoadedPlugin {
-                    manifest: PluginManifest { schema_version:1, id: namespace.into(), name:namespace.into(), version:"test".into(), entry:"plugin.js".into(), icon:"icon.svg".into(), brand_color:None, lines:vec![], links:vec![] },
-                    plugin_dir:root.path().into(), icon_data_url:"data:image/svg+xml;base64,".into(),
-                    entry_script: r#"globalThis.__openusage_plugin = {probe(ctx) {
-                        const result = ctx.host.ccusage.query();
-                        if (result.status !== 'ok') throw new Error(result.status);
-                        const day = result.data.daily[0];
-                        return {lines:[ctx.line.text({label:'Cost',value:'$' + ctx.fmt.dollars(day.totalCost * 100).toFixed(2)}),
-                            ctx.line.barChart({label:'Trend',points:[{label:day.date,value:day.totalTokens}]})]};
-                    }};"#.into(),
-                };
-                let output = runtime::execute_provider_in_context(&ctx, &plugin, None, &Arc::new(Mutex::new(Vec::new())), &[AuthSource::Native], None, None);
-                assert_eq!(output.outputs.len(), 1);
-                let output = serde_json::to_value(&output.outputs[0]).unwrap();
-                assert_eq!(output["lines"][0]["type"], "text", "{output}");
-                assert_eq!(output["lines"][0]["value"], "$0.50");
-                assert_eq!(output["lines"][1]["type"], "barChart");
-                assert_eq!(output["lines"][1]["points"][0], serde_json::json!({"label":"2026-10-20","value":tokens as f64}));
-            });
+            let host = Object::new(ctx.clone()).unwrap();
+            let probe = Object::new(ctx.clone()).unwrap();
+            probe.set("host", host.clone()).unwrap();
+            ctx.globals().set("__openusage_ctx", probe).unwrap();
+            let program = program.clone();
+            // Only executable discovery is replaced; query, process I/O and parsing are real.
+            inject_ccusage_with_runners(&ctx, &host, namespace, move || vec![(CcusageRunnerKind::Bunx, program.clone())]).unwrap();
+            patch_ccusage_wrapper(&ctx).unwrap();
+            inject_utils(&ctx).unwrap();
+            let value: String = ctx.eval("JSON.stringify(__openusage_ctx.host.ccusage.query())").unwrap();
+            let value: serde_json::Value = serde_json::from_str(&value).unwrap();
+            assert_eq!(value, serde_json::json!({"status":"ok","data":{"daily":[{"date":"2026-10-20","totalTokens":tokens,"totalCost":0.5,"models":{"model-a":{"totalTokens":tokens}},"modelBreakdowns":[{"modelName":"model-a","totalTokens":tokens}]}]}}));
+        });
+            let plugin = LoadedPlugin {
+            manifest: PluginManifest {
+                schema_version: 1, id: namespace.into(), name: namespace.into(),
+                version: "test".into(), entry: "plugin.js".into(), icon: "icon.svg".into(),
+                brand_color: None, lines: vec![], links: vec![],
+            },
+            plugin_dir: root.path().into(),
+            icon_data_url: "data:image/svg+xml;base64,".into(),
+            entry_script: r#"globalThis.__openusage_plugin = {probe(ctx) {
+                const result = ctx.host.ccusage.query();
+                if (result.status !== 'ok') throw new Error(result.status);
+                const day = result.data.daily[0];
+                return {lines:[ctx.line.text({label:'Cost',value:'$' + ctx.fmt.dollars(day.totalCost * 100).toFixed(2)}),
+                    ctx.line.barChart({label:'Trend',points:[{label:day.date,value:day.totalTokens}]})]};
+            }};"#.into(),
+        };
+            let fixture_program = program.clone();
+            let sandbox =
+                SandboxExecutorOptions::new(root.path()).with_before_plugin(Arc::new(move |ctx| {
+                    let base: Object = ctx
+                        .globals()
+                        .get("__openusage_ctx")
+                        .map_err(|error| format!("{error}"))?;
+                    let host: Object = base.get("host").map_err(|error| format!("{error}"))?;
+                    let program = fixture_program.clone();
+                    inject_ccusage_with_runners(ctx, &host, namespace, move || {
+                        vec![(CcusageRunnerKind::Bunx, program.clone())]
+                    })
+                    .map_err(|error| error.to_string())?;
+                    patch_ccusage_wrapper(ctx).map_err(|error| error.to_string())
+                }));
+            let output = executor::run_once_blocking(
+                PluginExecutorConfig::new(root.path(), "test").with_sandbox(sandbox),
+                &plugin,
+                &[AuthSource::Native],
+            );
+            assert_eq!(output.outputs.len(), 1);
+            let output = serde_json::to_value(&output.outputs[0]).unwrap();
+            assert_eq!(output["lines"][0]["type"], "text", "{output}");
+            assert_eq!(output["lines"][0]["value"], "$0.50");
+            assert_eq!(output["lines"][1]["type"], "barChart");
+            assert_eq!(
+                output["lines"][1]["points"][0],
+                serde_json::json!({"label":"2026-10-20","value":tokens as f64})
+            );
         }
     }
 
@@ -6620,6 +6746,31 @@ mod sqlite_native_tests {
                 eval_json(&ctx, "interactions.logs.filter(x => x[0] !== 'info')"),
                 json!([])
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod time_tests {
+    use super::*;
+    use rquickjs::{Context, Runtime};
+
+    #[test]
+    fn native_duration_clock_is_anchored_and_independent_of_js_wall_time() {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            ctx.eval::<(), _>("Date.now = function () { return 0; };")
+                .unwrap();
+            let host = Object::new(ctx.clone()).unwrap();
+            inject_time(&ctx, &host).unwrap();
+            ctx.globals().set("host", host).unwrap();
+            let first: f64 = ctx.eval("host.time.monotonicMs()").unwrap();
+            assert!(first.is_finite() && first > 0.0);
+            ctx.eval::<(), _>("Date.now = function () { return -9000000000000000; };")
+                .unwrap();
+            let second: f64 = ctx.eval("host.time.monotonicMs()").unwrap();
+            assert!(second >= first);
         });
     }
 }

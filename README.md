@@ -52,9 +52,10 @@ for Pi's supported login types.
 ### `run-daemon` mode
 
 - Best for frequent reads and low-latency consumers
-- Keeps daemon process running and cache populated; a QuickJS runtime is
-  created per provider refresh and shared only by discovery and sequential
-  probe calls within that refresh
+- Keeps daemon process running and cache populated, with a separate initialized
+  QuickJS instance for each account across refreshes
+- Preserves plugin-local caches and request throttles; refreshing a snapshot does
+  not guarantee a new upstream request
 - Data is then available immediately through REST API or `openusage-cli query`
 
 See [docs/daemon-modes.md](docs/daemon-modes.md) for mode behavior, tradeoffs, and operational guidance.

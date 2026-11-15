@@ -12,12 +12,14 @@ const HARNESS: &str = r#"
 ;(function () {
     var ctx = globalThis.__openusage_ctx;
     var cases = __CASES__;
-    var path = __PATH__;
+    var pathPrefix = __PATH_PREFIX__;
     var write = ctx.host.fs.writeText;
     var observed = {requests: [], reads: [], env: [], warnings: [], probes: [], fixtures: []};
     var initialGlobals = Object.getOwnPropertyNames(globalThis);
-    var index = -1, current;
-    function persist() { write(path, JSON.stringify(observed)); }
+    var index = null, current;
+    function persist() {
+        if (index !== null) write(pathPrefix + '-' + index + '.json', JSON.stringify(observed));
+    }
     function snapshot(object) {
         var keys = Object.getOwnPropertyNames(object);
         var values = keys.map(function (key) { return Object.getOwnPropertyDescriptor(object, key); });
@@ -71,8 +73,11 @@ const HARNESS: &str = r#"
         return cases.map(function (_, i) { return {id: 'fixture-' + i}; });
     };
     globalThis.__openusage_plugin.probe = function (scoped) {
-        index += 1;
+        var match = /^fixture-(\d+)$/.exec(scoped.account.id);
+        if (!match) throw new Error('unexpected fixture account id: ' + scoped.account.id);
+        index = Number(match[1]);
         current = cases[index];
+        if (!current) throw new Error('fixture account has no case: ' + scoped.account.id);
         reader.read = read; reader.readProfiles = readProfiles;
         observed.fixtures.push(reader.readProfiles({hosts: ['fixture.invalid'], names: ['fixture']}));
         if (current.noProfiles) delete reader.readProfiles;
@@ -85,6 +90,7 @@ const HARNESS: &str = r#"
         try { return original(scoped); }
         finally {
             observed.probes.push({
+                account: scoped.account.id,
                 nowIso: scoped.nowIso,
                 unchanged: snapshots.every(function (unchanged) { return unchanged(); }) &&
                     reader.read === (current.noRead ? undefined : read) &&
@@ -99,7 +105,6 @@ const HARNESS: &str = r#"
             persist();
         }
     };
-    persist();
 })();
 "#;
 
@@ -125,13 +130,19 @@ fn probe(paths: &HermeticPaths, cases: Vec<Value>, corrected: bool) -> (Vec<Valu
         )
         .expect("install maintained profile correction");
     }
-    let observation = paths.root.join("observed.json");
+    let observation_prefix = paths.root.join("observed");
+    for index in 0..cases.len() {
+        let path = paths.root.join(format!("observed-{index}.json"));
+        if path.exists() {
+            fs::remove_file(path).expect("clear stale account observation");
+        }
+    }
     plugin.entry_script.push_str(
         &HARNESS
             .replace("__CASES__", &serde_json::to_string(&cases).unwrap())
             .replace(
-                "__PATH__",
-                &serde_json::to_string(&observation.to_string_lossy()).unwrap(),
+                "__PATH_PREFIX__",
+                &serde_json::to_string(&observation_prefix.to_string_lossy()).unwrap(),
             ),
     );
     let result = runtime::run_probe_in_sandbox(
@@ -141,7 +152,29 @@ fn probe(paths: &HermeticPaths, cases: Vec<Value>, corrected: bool) -> (Vec<Valu
         corrected.then_some(paths.overrides.as_path()),
         &paths.root,
     );
-    let observed: Value = serde_json::from_str(&fs::read_to_string(observation).unwrap()).unwrap();
+    assert_eq!(
+        result.outputs.len(),
+        cases.len(),
+        "one output per selected fixture account"
+    );
+    let mut observed =
+        json!({"requests":[],"reads":[],"env":[],"warnings":[],"probes":[],"fixtures":[]});
+    for index in 0..cases.len() {
+        let path = paths.root.join(format!("observed-{index}.json"));
+        let instance: Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap_or_else(|error| {
+                panic!("missing account observation {}: {error}", path.display())
+            }))
+            .unwrap();
+        assert_eq!(instance["probes"].as_array().unwrap().len(), 1);
+        assert_eq!(instance["probes"][0]["account"], format!("fixture-{index}"));
+        for key in ["requests", "reads", "env", "warnings", "probes", "fixtures"] {
+            observed[key]
+                .as_array_mut()
+                .unwrap()
+                .extend(instance[key].as_array().unwrap().iter().cloned());
+        }
+    }
     assert_eq!(
         observed["probes"].as_array().unwrap().len(),
         cases.len(),

@@ -38,6 +38,15 @@
             plugin.probe = originalProbe;
             return plugin.probe;
         },
+        replacePrepareAccount: function(replacement) {
+            if (typeof replacement !== "function") {
+                throw "replacePrepareAccount expects a function";
+            }
+            plugin.prepareAccount = function(ctx, descriptor) {
+                return replacement(ctx, descriptor);
+            };
+            return plugin.prepareAccount;
+        },
         originalDiscoverAccounts: originalDiscoverAccounts,
         replaceDiscoverAccounts: function(replacement) {
             if (typeof replacement !== "function") {

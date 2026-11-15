@@ -22,12 +22,13 @@ fn selected_routes(id: &str, selection: &str, options: Value) -> (Vec<Value>, Va
     let harness = format!(
         r#"
         var observed = {{requests:[], writes:[], subscriptions:[]}};
+        globalThis.__test_state = {{}};
         var document = {document};
         var reject = {reject};
         globalThis.__openusage_ctx = {{host:{{fs:{{
             exists: function () {{return true;}},
             readText: function () {{return JSON.stringify(document);}},
-            subscribeFile: function (path) {{observed.subscriptions.push(path);}}
+            subscribeFile: function (path) {{observed.subscriptions.push(path); __fixture_call({{op:"record",kind:"subscribe",value:path}});}}
         }}}}}};
     "#,
         document = auth(),
@@ -54,15 +55,26 @@ fn selected_routes(id: &str, selection: &str, options: Value) -> (Vec<Value>, Va
     };
     let plugin = format!(
         r#"{loaders}
-        globalThis.__openusage_plugin = {{probe:function (ctx) {{
+        // The pinned Claude override structurally patches these named targets.
+        function lookupLivePlan(ctx, accessToken, oauth) {{return null;}}
+        function probe(ctx) {{
+            if (false) {{
+                var nowMs = Date.now();
+                var backoffMs = 0;
+                nowMs + backoffMs;
+            }}
             var token = selectedToken(ctx);
-            observed.requests.push({{headers:{{Authorization:'Bearer ' + token}}}});
+            var request = {{headers:{{Authorization:'Bearer ' + token}}}};
+            observed.requests.push(request);
+            __fixture_call({{op:"record",kind:"request",value:request}});
             if (reject && token.indexOf('oc-') === 0) throw 'Selected credentials rejected';
             return {{lines:[{{type:'text',label:'Token',value:token}}]}};
-        }}}};
+        }}
+        globalThis.__openusage_plugin = {{probe:probe}};
     "#
     );
     let spec = ProviderSpec {
+        shared_fixture: Some(support::override_runner::SharedFixture::default()),
         plugin_id: id,
         plugin_name: id,
         plugin_source: &plugin,
@@ -83,7 +95,13 @@ fn selected_routes(id: &str, selection: &str, options: Value) -> (Vec<Value>, Va
         .iter()
         .map(|output| serde_json::to_value(output).unwrap())
         .collect();
-    (outputs, assertion.unwrap())
+    (
+        outputs,
+        assertion
+            .unwrap()
+            .external
+            .expect("shared external observations"),
+    )
 }
 
 fn native(paths: &HermeticPaths) {
@@ -466,16 +484,18 @@ fn opencode_watch_survives_daemon_clear_discover_replace_lifecycle() {
         use std::time::Duration;
         use tokio::sync::mpsc;
 
+        use openusage_cli::plugin_engine::executor::{
+            PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions,
+        };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        // Discovery-only lifecycle: no native credential readers or account network probes.
-        let state = DaemonState::new(
-            plugins,
-            paths.app_data.clone(),
-            "test".into(),
-            Some(paths.overrides.clone()),
-            Some(tx),
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(&paths.app_data, "test")
+                .with_plugin_overrides_dir(Some(paths.overrides.clone()))
+                .with_sandbox(SandboxExecutorOptions::new(&paths.root)),
         )
-        .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
+        .expect("sandboxed plugin executor");
+        let state = DaemonState::new(plugins, executor, Some(tx))
+            .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
         let expected_path = paths.root.join(AUTH);
         let monitor = tokio::spawn(async move {
             for exists in [false, true, false] {

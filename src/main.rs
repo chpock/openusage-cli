@@ -2,10 +2,13 @@ use anyhow::{Context, Result, anyhow};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use openusage_cli::config;
-use openusage_cli::daemon::{CachedPluginSnapshot, DaemonState};
+use openusage_cli::daemon::{CachedPluginSnapshot, DaemonState, SHUTDOWN_DRAIN_TIMEOUT};
 use openusage_cli::discovery::{PublishedDiscovery, discover_daemon_endpoint_with_override};
 use openusage_cli::http_api::{self, ApiState, AvailablePlugins, LifecycleCommand, RuntimeConfig};
 use openusage_cli::instance_control::{self, ExistingInstancePolicy, ServiceMode};
+use openusage_cli::plugin_engine::executor::{
+    ExecutorError, ExecutorFailure, PluginExecutor, PluginExecutorConfig,
+};
 use openusage_cli::plugin_engine::manifest;
 use openusage_cli::plugin_engine::runtime::MetricLine;
 use openusage_cli::restart_watcher;
@@ -559,15 +562,14 @@ async fn initialize_runtime_context(
         log::info!("plugin overrides disabled (no overrides dir found)");
     }
 
+    let executor = PluginExecutor::spawn(
+        PluginExecutorConfig::new(app_data_dir.clone(), app_version)
+            .with_plugin_overrides_dir(plugin_overrides_dir.clone()),
+    )
+    .context("failed to initialize plugin execution")?;
     let daemon = Arc::new(
-        DaemonState::new(
-            plugins,
-            app_data_dir.clone(),
-            app_version.to_string(),
-            plugin_overrides_dir.clone(),
-            monitor_cmd_tx.clone(),
-        )
-        .with_enabled_auth_sources(shared.enabled_auth_sources.clone()),
+        DaemonState::new(plugins, executor, monitor_cmd_tx.clone())
+            .with_enabled_auth_sources(shared.enabled_auth_sources.clone()),
     );
 
     if perform_initial_refresh {
@@ -578,6 +580,9 @@ async fn initialize_runtime_context(
                 log_plugin_initialization_summary(&snapshots);
             }
             Err(err) => {
+                if err.downcast_ref::<ExecutorError>().is_some() {
+                    return Err(err.context("initial plugin executor refresh failed"));
+                }
                 log::warn!("initial plugin refresh failed: {}", err);
                 log_plugin_initialization_failure_summary(&plugin_ids, &err.to_string());
             }
@@ -975,6 +980,10 @@ async fn run_daemon_mode(
     let (lifecycle_tx, lifecycle_rx) = tokio::sync::oneshot::channel::<LifecycleCommand>();
     let lifecycle_tx = Arc::new(tokio::sync::Mutex::new(Some(lifecycle_tx)));
     let lifecycle_reason = Arc::new(AtomicU8::new(LIFECYCLE_NONE));
+    let executor_failure_task = tokio::spawn(forward_executor_failure(
+        daemon.executor_failure_receiver(),
+        Arc::clone(&lifecycle_tx),
+    ));
 
     let runtime_config = RuntimeConfigState::from_daemon_runtime(
         app_version,
@@ -1003,6 +1012,13 @@ async fn run_daemon_mode(
         lifecycle_rx,
         Arc::clone(&lifecycle_reason),
     );
+    let refresh_abort = refresh_task.as_ref().map(|task| task.abort_handle());
+    let shutdown = async move {
+        shutdown.await;
+        if let Some(refresh_abort) = refresh_abort {
+            refresh_abort.abort();
+        }
+    };
     let (server_shutdown_tx, server_shutdown_rx) = tokio::sync::oneshot::channel();
     let server_task = tokio::spawn(async move {
         axum::serve(
@@ -1030,7 +1046,7 @@ async fn run_daemon_mode(
         watchdog_task = spawn_systemd_watchdog_task(runtime.service_mode);
 
         // --- Restart watcher (independent, always operational) ---
-        let (restart_action_tx, mut restart_action_rx) =
+        let (restart_action_tx, restart_action_rx) =
             mpsc::unbounded_channel::<restart_watcher::WatchAction>();
 
         restart_watcher_handle = match build_restart_watch_inputs(&runtime, &initialized)
@@ -1051,24 +1067,10 @@ async fn run_daemon_mode(
         };
 
         // Restart dispatcher: immediate, independent — never blocked by refresh.
-        let restart_lifecycle_tx = Arc::clone(&lifecycle_tx);
-        restart_dispatch_handle = Some(tokio::spawn(async move {
-            while let Some(_action) = restart_action_rx.recv().await {
-                log::info!("daemon restart requested by filesystem watcher");
-                let mut tx_guard = restart_lifecycle_tx.lock().await;
-                if let Some(tx) = tx_guard.take() {
-                    if tx.send(LifecycleCommand::Restart).is_err() {
-                        log::warn!(
-                            "filesystem watcher could not trigger restart: lifecycle channel already closed"
-                        );
-                    }
-                } else {
-                    log::warn!(
-                        "filesystem watcher could not trigger restart: lifecycle command already requested"
-                    );
-                }
-            }
-        }));
+        restart_dispatch_handle = Some(tokio::spawn(forward_restart_actions(
+            restart_action_rx,
+            Arc::clone(&lifecycle_tx),
+        )));
 
         // --- Dynamic provider file-monitor dispatcher: owned refresh + drain ---
         // Only spawned when the actor started successfully.
@@ -1143,9 +1145,10 @@ async fn run_daemon_mode(
         server_shutdown_tx,
         wait_for_http_server_readiness(bound_addr),
         on_ready,
+        || daemon.stop_refreshes(),
+        || daemon.wait_for_refreshes(),
     )
     .await;
-
     if let Some(task) = refresh_task {
         task.abort();
         match task.await {
@@ -1216,6 +1219,17 @@ async fn run_daemon_mode(
         }
     }
 
+    executor_failure_task.abort();
+    match executor_failure_task.await {
+        Ok(()) => log::debug!("plugin executor failure dispatcher exited"),
+        Err(err) if err.is_cancelled() => {
+            log::debug!("plugin executor failure dispatcher cancelled during shutdown")
+        }
+        Err(err) => log::warn!(
+            "plugin executor failure dispatcher ended with error: {}",
+            err
+        ),
+    }
     server_result?;
 
     log::info!("HTTP server stopped");
@@ -1229,6 +1243,10 @@ async fn run_daemon_mode(
             notify_systemd_status(runtime.service_mode, "reloading daemon");
             notify_systemd_reloading(runtime.service_mode);
         }
+    }
+    let executor_failure = daemon.executor_failure_receiver().borrow().clone();
+    if let Some(failure) = executor_failure {
+        return Err(ExecutorError::WorkerFailed(failure).into());
     }
     if lifecycle_reason_value == LIFECYCLE_RESTART {
         let outcome = restart_outcome_for_service_mode(runtime.service_mode);
@@ -1244,6 +1262,46 @@ async fn run_daemon_mode(
     Ok(RunOutcome::Completed)
 }
 
+async fn forward_restart_actions(
+    mut actions: mpsc::UnboundedReceiver<restart_watcher::WatchAction>,
+    lifecycle_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<LifecycleCommand>>>>,
+) {
+    while let Some(_action) = actions.recv().await {
+        log::info!("daemon restart requested by filesystem watcher");
+        let mut tx_guard = lifecycle_tx.lock().await;
+        if let Some(tx) = tx_guard.take() {
+            if tx.send(LifecycleCommand::Restart).is_err() {
+                log::warn!(
+                    "filesystem watcher could not trigger restart: lifecycle channel already closed"
+                );
+            }
+        } else {
+            log::warn!(
+                "filesystem watcher could not trigger restart: lifecycle command already requested"
+            );
+        }
+    }
+}
+
+async fn forward_executor_failure(
+    mut failures: tokio::sync::watch::Receiver<Option<ExecutorFailure>>,
+    lifecycle_tx: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<LifecycleCommand>>>>,
+) {
+    loop {
+        let failure = failures.borrow_and_update().clone();
+        if let Some(failure) = failure {
+            log::error!("plugin executor terminated unexpectedly: {:?}", failure);
+            if let Some(tx) = lifecycle_tx.lock().await.take() {
+                let _ = tx.send(LifecycleCommand::Shutdown);
+            }
+            return;
+        }
+        if failures.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn wait_for_daemon_shutdown(
     signal: impl std::future::Future<Output = ()>,
     lifecycle_rx: tokio::sync::oneshot::Receiver<LifecycleCommand>,
@@ -1255,7 +1313,7 @@ async fn wait_for_daemon_shutdown(
             match command {
                 Ok(LifecycleCommand::Shutdown) => {
                     lifecycle_reason.store(LIFECYCLE_SHUTDOWN, Ordering::Relaxed);
-                    log::info!("shutdown triggered via HTTP API");
+                    log::info!("daemon shutdown requested");
                 }
                 Ok(LifecycleCommand::Restart) => {
                     lifecycle_reason.store(LIFECYCLE_RESTART, Ordering::Relaxed);
@@ -1269,36 +1327,83 @@ async fn wait_for_daemon_shutdown(
     }
 }
 
-async fn run_http_server_lifecycle(
+async fn run_http_server_lifecycle<F: std::future::Future<Output = ()>>(
     mut server: tokio::task::JoinHandle<Result<()>>,
     shutdown: impl std::future::Future<Output = ()>,
     shutdown_tx: tokio::sync::oneshot::Sender<()>,
     readiness: impl std::future::Future<Output = Result<()>>,
     on_ready: impl FnOnce() -> Result<()>,
+    on_stopping: impl FnOnce(),
+    drain_refreshes: impl FnOnce() -> F,
 ) -> Result<()> {
     tokio::pin!(shutdown);
+    let mut server_result = None;
+    let mut startup_error = None;
     // Stop and server termination take precedence over a simultaneous health success.
     // Readiness is dropped before graceful draining, which may outlive startup.
     let startup = tokio::select! {
         biased;
         _ = &mut shutdown => None,
-        result = &mut server => return result.context("http server task failed to join")?,
+        result = &mut server => {
+            server_result = Some(result.context("http server task failed to join").and_then(|result| result));
+            None
+        },
         result = readiness => Some(result.context("HTTP server did not become ready in time")),
     };
     if let Some(startup) = startup {
-        if let Err(err) = startup.and_then(|()| on_ready()) {
-            server.abort();
-            let _ = server.await;
-            return Err(err);
-        }
-        tokio::select! {
-            biased;
-            _ = shutdown => {},
-            result = &mut server => return result.context("http server task failed to join")?,
+        match startup.and_then(|()| on_ready()) {
+            Err(error) => startup_error = Some(error),
+            Ok(()) => {
+                tokio::select! {
+                    biased;
+                    _ = shutdown => {},
+                    result = &mut server => {
+                        server_result = Some(result.context("http server task failed to join").and_then(|result| result));
+                    },
+                }
+            }
         }
     }
+    // Error paths also close admission and share one deadline with HTTP shutdown.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    on_stopping();
     let _ = shutdown_tx.send(());
-    server.await.context("http server task failed to join")?
+    if startup_error.is_some() {
+        server.abort();
+    }
+    let drain = tokio::time::timeout_at(deadline, async {
+        if server_result.is_none() {
+            server_result = Some(
+                (&mut server)
+                    .await
+                    .context("http server task failed to join")
+                    .and_then(|result| result),
+            );
+        }
+        drain_refreshes().await;
+    })
+    .await;
+    if drain.is_err() {
+        if server_result.is_none() {
+            server.abort();
+            match server.await {
+                Ok(result) => server_result = Some(result),
+                Err(error) if !error.is_cancelled() => {
+                    server_result = Some(Err(error).context("http server task failed to join"));
+                }
+                Err(_) => {}
+            }
+        }
+        // Axum connection tasks may outlive its serve waiter. The caller must
+        // continue to process exit or reexec rather than resume serving.
+        log::warn!(
+            "timed out after five seconds draining HTTP connections and accepted provider refreshes; continuing shutdown"
+        );
+    }
+    match startup_error {
+        Some(error) => Err(error),
+        None => server_result.unwrap_or(Ok(())),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3323,6 +3428,8 @@ mod tests {
                 Err(anyhow!("health endpoint closed during shutdown"))
             },
             || panic!("must not announce readiness during shutdown"),
+            || {},
+            || std::future::ready(()),
         )
         .await;
         assert!(
@@ -3357,6 +3464,8 @@ mod tests {
                 std::future::pending::<Result<()>>().await
             },
             || panic!("early stop must not start ready-only tasks"),
+            || {},
+            || std::future::ready(()),
         ));
         readiness_started_rx
             .await
@@ -3393,6 +3502,8 @@ mod tests {
             shutdown_tx,
             std::future::ready(Ok(())),
             || panic!("simultaneous stop must not announce READY or start watchdog"),
+            || {},
+            || std::future::ready(()),
         )
         .await
         .expect("clean early stop");
@@ -3421,6 +3532,8 @@ mod tests {
                 ready_count.set(ready_count.get() + 1);
                 Ok(())
             },
+            || {},
+            || std::future::ready(()),
         );
         tokio::pin!(lifecycle);
         let mut cx = Context::from_waker(Waker::noop());
@@ -3465,6 +3578,8 @@ mod tests {
                     );
                     Err(anyhow!(notification_error.expect("notification error")))
                 },
+                || {},
+                || std::future::ready(()),
             )
             .await
             .expect_err("genuine startup failure");
@@ -3499,6 +3614,8 @@ mod tests {
                 shutdown_tx,
                 std::future::ready(Ok(())),
                 || panic!("terminated server must not announce readiness"),
+                || {},
+                || std::future::ready(()),
             )
             .await
             .expect_err("server failure must survive startup coordination");
@@ -3537,6 +3654,8 @@ mod tests {
                     fail_tx.send(()).expect("release failure");
                     Ok(())
                 },
+                || {},
+                || std::future::ready(()),
             )
             .await
             .expect_err("server failure after readiness");
@@ -3562,6 +3681,8 @@ mod tests {
             shutdown_tx,
             std::future::pending(),
             || panic!("must not announce readiness"),
+            || {},
+            || std::future::ready(()),
         )
         .await
         .expect_err("early stop must not mask serve errors");
@@ -3603,6 +3724,8 @@ mod tests {
                 shutdown_tx,
                 std::future::pending(),
                 || panic!("early lifecycle request must not announce ready"),
+                || {},
+                || std::future::ready(()),
             )
             .await
             .expect("clean early lifecycle request");
@@ -3652,6 +3775,8 @@ mod tests {
             shutdown_tx,
             wait_for_http_server_readiness(addr),
             || panic!("unhealthy server must not announce readiness"),
+            || {},
+            || std::future::ready(()),
         )
         .await
         .expect_err("ordinary readiness timeout");
@@ -4035,14 +4160,14 @@ mod tests {
         }
     }
 
+    fn test_daemon(plugins: Vec<manifest::LoadedPlugin>) -> DaemonState {
+        let executor = PluginExecutor::spawn(PluginExecutorConfig::new(".", "0.0.0-test"))
+            .expect("test plugin executor");
+        DaemonState::new(plugins, executor, None)
+    }
+
     fn daemon_with_stale_reset_plugin() -> DaemonState {
-        DaemonState::new(
-            vec![stale_reset_plugin()],
-            PathBuf::from("."),
-            "0.0.0-test".to_string(),
-            None,
-            None,
-        )
+        test_daemon(vec![stale_reset_plugin()])
     }
 
     fn future_reset_plugin() -> manifest::LoadedPlugin {
@@ -4081,13 +4206,7 @@ mod tests {
     }
 
     fn daemon_with_future_reset_plugin() -> DaemonState {
-        DaemonState::new(
-            vec![future_reset_plugin()],
-            PathBuf::from("."),
-            "0.0.0-test".to_string(),
-            None,
-            None,
-        )
+        test_daemon(vec![future_reset_plugin()])
     }
 
     fn no_reset_marker_plugin() -> manifest::LoadedPlugin {
@@ -4123,23 +4242,11 @@ mod tests {
     }
 
     fn daemon_with_no_reset_marker_plugin() -> DaemonState {
-        DaemonState::new(
-            vec![no_reset_marker_plugin()],
-            PathBuf::from("."),
-            "0.0.0-test".to_string(),
-            None,
-            None,
-        )
+        test_daemon(vec![no_reset_marker_plugin()])
     }
 
     fn daemon_with_mixed_reset_plugins() -> DaemonState {
-        DaemonState::new(
-            vec![stale_reset_plugin(), future_reset_plugin()],
-            PathBuf::from("."),
-            "0.0.0-test".to_string(),
-            None,
-            None,
-        )
+        test_daemon(vec![stale_reset_plugin(), future_reset_plugin()])
     }
 
     #[tokio::test]
@@ -4574,5 +4681,404 @@ mod tests {
             delayed_tick.is_ok(),
             "expected interval tick within timeout"
         );
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/hermetic.rs"]
+mod lifecycle_hermetic;
+
+#[cfg(test)]
+mod executor_lifecycle_tests {
+    use super::*;
+    use openusage_cli::config::DEFAULT_AUTH_SOURCES;
+    use openusage_cli::plugin_engine::executor::SandboxExecutorOptions;
+    use openusage_cli::plugin_engine::manifest::{LoadedPlugin, PluginManifest};
+    use tokio::sync::oneshot;
+
+    fn plugin(script: &str) -> LoadedPlugin {
+        LoadedPlugin {
+            manifest: PluginManifest {
+                schema_version: 1,
+                id: "lifecycle-fixture".into(),
+                name: "Lifecycle fixture".into(),
+                version: "test".into(),
+                entry: "plugin.js".into(),
+                icon: "icon.svg".into(),
+                brand_color: None,
+                lines: Vec::new(),
+                links: Vec::new(),
+            },
+            plugin_dir: PathBuf::new(),
+            entry_script: script.into(),
+            icon_data_url: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_panic_requests_shutdown_without_another_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        let executor =
+            PluginExecutor::spawn(PluginExecutorConfig::new(root.path(), "test").with_sandbox(
+                SandboxExecutorOptions::new(root.path()).with_before_plugin(Arc::new(|_| {
+                    panic!("synthetic owning-thread failure");
+                })),
+            ))
+            .unwrap();
+        let (tx, rx) = oneshot::channel();
+        let lifecycle = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+        let dispatcher = tokio::spawn(forward_executor_failure(
+            executor.failure_receiver(),
+            Arc::clone(&lifecycle),
+        ));
+        let error = executor
+            .refresh(
+                plugin("globalThis.__openusage_plugin={probe:function(){return {lines:[]};}};"),
+                DEFAULT_AUTH_SOURCES.to_vec(),
+            )
+            .await
+            .expect_err("owner failure");
+        assert!(matches!(error, ExecutorError::WorkerFailed(_)));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), rx)
+                .await
+                .expect("failure notification timeout")
+                .expect("lifecycle command"),
+            LifecycleCommand::Shutdown
+        );
+        assert_eq!(
+            *executor.failure_receiver().borrow(),
+            Some(ExecutorFailure::WorkerPanicked)
+        );
+        dispatcher.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn orderly_executor_close_does_not_request_daemon_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(root.path(), "test")
+                .with_sandbox(SandboxExecutorOptions::new(root.path())),
+        )
+        .unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        let lifecycle = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+        let dispatcher = tokio::spawn(forward_executor_failure(
+            executor.failure_receiver(),
+            Arc::clone(&lifecycle),
+        ));
+        executor.close().await.unwrap();
+        dispatcher.await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[test]
+    fn watch_changes_dispatch_restart_while_owner_is_held() {
+        let Some(paths) = lifecycle_hermetic::enter(
+            "executor_lifecycle_tests::watch_changes_dispatch_restart_while_owner_is_held",
+        ) else {
+            return;
+        };
+        struct Release(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for (kind, changed_file) in [
+                    ("config", "config.yaml"),
+                    ("plugin", "plugins/plugin.js"),
+                    ("override", "overrides/plugin.js"),
+                    ("binary", "binary"),
+                ] {
+                    let root = paths.root.join(kind);
+                    std::fs::create_dir_all(root.join("plugins")).unwrap();
+                    std::fs::create_dir_all(root.join("overrides")).unwrap();
+                    for file in ["config.yaml", "plugins/plugin.js", "overrides/plugin.js", "binary"] {
+                        std::fs::write(root.join(file), "initial\n").unwrap();
+                    }
+                    let registration = restart_watcher::build_restart_registration(
+                        restart_watcher::RestartWatchInputs {
+                            plugins_dir: root.join("plugins"),
+                            plugin_overrides_dir: Some(root.join("overrides")),
+                            config_file: Some(root.join("config.yaml")),
+                            binary_file: root.join("binary"),
+                        },
+                    ).unwrap();
+                    let (action_tx, action_rx) = mpsc::unbounded_channel();
+                    let watcher = restart_watcher::spawn_file_monitor(vec![registration], action_tx).unwrap();
+                    let (lifecycle_tx, lifecycle_rx) = oneshot::channel();
+                    let lifecycle = Arc::new(tokio::sync::Mutex::new(Some(lifecycle_tx)));
+                    let dispatcher = tokio::spawn(forward_restart_actions(action_rx, lifecycle));
+                    let reason = Arc::new(AtomicU8::new(LIFECYCLE_NONE));
+                    let shutdown = tokio::spawn(wait_for_daemon_shutdown(
+                        std::future::pending(), lifecycle_rx, Arc::clone(&reason),
+                    ));
+                    let (entered_tx, entered_rx) = oneshot::channel();
+                    let entered_tx = Arc::new(std::sync::Mutex::new(Some(entered_tx)));
+                    let (release_tx, release_rx) = std::sync::mpsc::channel();
+                    let mut release = Release(Some(release_tx));
+                    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+                    let entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let completions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let hook_entries = Arc::clone(&entries);
+                    let hook_completions = Arc::clone(&completions);
+                    let executor = PluginExecutor::spawn(
+                        PluginExecutorConfig::new(&paths.app_data, "test").with_sandbox(
+                            SandboxExecutorOptions::new(&paths.root).with_before_plugin(Arc::new(move |ctx| {
+                                let entered_tx = Arc::clone(&entered_tx);
+                                let release_rx = Arc::clone(&release_rx);
+                                let entries = Arc::clone(&hook_entries);
+                                let completions = Arc::clone(&hook_completions);
+                                let hold = rquickjs::Function::new(ctx.clone(), move || {
+                                    entries.fetch_add(1, Ordering::SeqCst);
+                                    entered_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                                    release_rx.lock().unwrap().recv_timeout(Duration::from_secs(20)).expect("probe release");
+                                    completions.fetch_add(1, Ordering::SeqCst);
+                                }).map_err(|error| error.to_string())?;
+                                ctx.globals().set("__hold_lifecycle_probe", hold).map_err(|error| error.to_string())
+                            })),
+                        ),
+                    ).unwrap();
+                    let daemon = Arc::new(DaemonState::new(vec![plugin(
+                        "globalThis.__openusage_plugin={probe:function(){__hold_lifecycle_probe();return {plan:'released',lines:[{type:'text',label:'State',value:'released'}]};}};"
+                    )], executor.clone(), None));
+                    let probe = {
+                        let daemon = Arc::clone(&daemon);
+                        tokio::spawn(async move { daemon.refresh(None).await })
+                    };
+                    tokio::time::timeout(Duration::from_secs(10), entered_rx).await.unwrap().unwrap();
+                    assert_eq!(entries.load(Ordering::SeqCst), 1);
+                    assert_eq!(completions.load(Ordering::SeqCst), 0);
+                    std::fs::write(root.join(changed_file), "changed\n").unwrap();
+                    tokio::time::timeout(Duration::from_secs(10), shutdown).await.expect("restart while probe is held").unwrap();
+                    assert_eq!(reason.load(Ordering::Relaxed), LIFECYCLE_RESTART, "{kind}");
+                    assert_eq!(completions.load(Ordering::SeqCst), 0, "restart must precede probe release");
+                    assert!(!probe.is_finished());
+                    release.0.take().unwrap().send(()).unwrap();
+                    let snapshots = tokio::time::timeout(Duration::from_secs(10), probe).await.unwrap().unwrap().unwrap();
+                    assert_eq!(snapshots[0].plan.as_deref(), Some("released"));
+                    assert_eq!(completions.load(Ordering::SeqCst), 1);
+                    executor.close().await.unwrap();
+                    watcher.abort();
+                    let _ = watcher.await;
+                    dispatcher.await.unwrap();
+                }
+            });
+    }
+
+    #[tokio::test]
+    async fn ordinary_javascript_error_does_not_request_daemon_shutdown() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(root.path(), "test")
+                .with_sandbox(SandboxExecutorOptions::new(root.path())),
+        )
+        .unwrap();
+        let (tx, mut rx) = oneshot::channel();
+        let lifecycle = Arc::new(tokio::sync::Mutex::new(Some(tx)));
+        let failures = executor.failure_receiver();
+        let dispatcher = tokio::spawn(forward_executor_failure(
+            failures.clone(),
+            Arc::clone(&lifecycle),
+        ));
+        let result = executor.refresh(plugin(
+            "globalThis.__openusage_plugin={probe:function(){throw 'ordinary probe failure';}};"
+        ), DEFAULT_AUTH_SOURCES.to_vec()).await.expect("normal provider error result");
+        assert_eq!(result.outputs.len(), 1);
+        assert!(
+            matches!(&result.outputs[0].lines[0], MetricLine::Badge {label,text,..}
+            if label == "Error" && text.contains("ordinary probe failure"))
+        );
+        assert!(failures.borrow().is_none());
+        executor.close().await.unwrap();
+        dispatcher.await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod shutdown_drain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn shared_shutdown_deadline_preserves_a_server_failure_while_refresh_drain_is_held() {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let drain_polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop_calls = std::sync::atomic::AtomicUsize::new(0);
+        let server = tokio::spawn(async move {
+            shutdown_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            Err(anyhow!("server failed before accepted work finished"))
+        });
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(7),
+            run_http_server_lifecycle(
+                server,
+                std::future::ready(()),
+                shutdown_tx,
+                std::future::pending(),
+                || panic!("stop before readiness must not announce ready"),
+                || {
+                    stop_calls.fetch_add(1, Ordering::SeqCst);
+                },
+                || async {
+                    drain_polls.fetch_add(1, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                },
+            ),
+        )
+        .await;
+        assert_eq!(
+            drain_polls.load(Ordering::SeqCst),
+            1,
+            "the complete production lifecycle must not begin a second drain"
+        );
+        assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+        let result = result.expect("HTTP and accepted work must share one five-second deadline");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("server failed before accepted work finished")
+        );
+        assert!(started.elapsed() + Duration::from_millis(50) >= SHUTDOWN_DRAIN_TIMEOUT);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "accepted-work drain must not start a second five-second budget after HTTP draining"
+        );
+    }
+}
+
+#[cfg(test)]
+mod http_failure_drain_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_http_failure_closes_admission_before_draining_accepted_work() {
+        for failure in 0..4 {
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            let drains = std::sync::atomic::AtomicUsize::new(0);
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+            let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+            let ready_calls = std::cell::Cell::new(0);
+            let server = tokio::spawn(async move {
+                if failure == 1 {
+                    ready_rx.await.expect("server failure follows readiness");
+                }
+                if failure < 2 {
+                    let _ = finished_tx.send(());
+                    Err(anyhow!("failure-{failure}"))
+                } else {
+                    std::future::pending::<Result<()>>().await
+                }
+            });
+            if failure == 0 {
+                finished_rx.await.unwrap();
+                assert!(server.is_finished());
+            }
+            let result = run_http_server_lifecycle(
+                server,
+                std::future::pending(),
+                shutdown_tx,
+                async {
+                    match failure {
+                        0 => std::future::pending::<Result<()>>().await,
+                        2 => Err(anyhow!("failure-{failure}")),
+                        _ => Ok(()),
+                    }
+                },
+                || {
+                    ready_calls.set(ready_calls.get() + 1);
+                    assert_ne!(failure, 0, "a terminated server cannot announce ready");
+                    if failure == 1 {
+                        ready_tx.send(()).unwrap();
+                    }
+                    if failure == 3 {
+                        Err(anyhow!("failure-{failure}"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    assert!(!stopped.swap(true, Ordering::SeqCst));
+                },
+                || async {
+                    assert!(
+                        stopped.load(Ordering::SeqCst),
+                        "new refresh admission must close before draining accepted work"
+                    );
+                    drains.fetch_add(1, Ordering::SeqCst);
+                },
+            )
+            .await;
+            assert!(format!("{:#}", result.unwrap_err()).contains(&format!("failure-{failure}")));
+            assert_eq!(drains.load(Ordering::SeqCst), 1);
+            assert_eq!(ready_calls.get(), usize::from(matches!(failure, 1 | 3)));
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_errors_survive_the_accepted_work_drain_deadline() {
+        for notification_error in [false, true] {
+            let (shutdown_tx, _shutdown_rx) = tokio::sync::oneshot::channel();
+            let stopped = std::sync::atomic::AtomicBool::new(false);
+            let drains = std::sync::atomic::AtomicUsize::new(0);
+            let message = if notification_error {
+                "ready notification failed"
+            } else {
+                "health startup failed"
+            };
+            let server = tokio::spawn(std::future::pending::<Result<()>>());
+            let abort = server.abort_handle();
+            let started = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(7),
+                run_http_server_lifecycle(
+                    server,
+                    std::future::pending(),
+                    shutdown_tx,
+                    std::future::ready(if notification_error {
+                        Ok(())
+                    } else {
+                        Err(anyhow!(message))
+                    }),
+                    || {
+                        assert!(notification_error, "health failure must not announce ready");
+                        Err(anyhow!(message))
+                    },
+                    || {
+                        stopped.store(true, Ordering::SeqCst);
+                    },
+                    || async {
+                        assert!(stopped.load(Ordering::SeqCst));
+                        drains.fetch_add(1, Ordering::SeqCst);
+                        std::future::pending::<()>().await;
+                    },
+                ),
+            )
+            .await
+            .expect("startup failure must not start a second drain budget");
+            assert!(format!("{:#}", result.unwrap_err()).contains(message));
+            assert_eq!(drains.load(Ordering::SeqCst), 1);
+            assert!(abort.is_finished());
+            assert!(started.elapsed() + Duration::from_millis(50) >= SHUTDOWN_DRAIN_TIMEOUT);
+            assert!(started.elapsed() < Duration::from_secs(6));
+        }
     }
 }

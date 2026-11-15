@@ -209,6 +209,9 @@ have different timestamps; the collection is not a globally simultaneous sample.
 identity, imply an HTTP error or automatically discard valid metrics. Its
 absence is not proof all possible metrics are available. A warning-only probe
 with no valid lines does not bypass the existing empty-result error behavior.
+A malformed result (absent/non-array `lines` or a non-object array element) is
+replaced by an error snapshot without retaining its `plan` or `warning`. An empty
+`lines` array still uses the normal empty-result behavior, including its warning.
 
 Complete snapshot with a warning:
 
@@ -304,7 +307,10 @@ it does not choose the first account. There is no public account selector yet.
 - `GET /v1/usage` reads cached snapshots unless `refresh=true` is supplied.
   Reading does not probe providers or synthesize uncached placeholders.
 - `GET /v1/usage?refresh=true` refreshes selected providers and returns their new
-  snapshots, not the entire unfiltered cache.
+  snapshots, not the entire unfiltered cache. It does not bypass plugin-local
+  minimum intervals, cached data or rate-limit backoff in the retained account
+  instance, so it does not guarantee a new upstream request. The same applies to
+  `POST /v1/probe` and scheduled/file-triggered/past-reset refreshes.
 - `pluginIds` is a comma-separated exact-ID filter, not a glob or account filter.
   Whitespace and empty tokens are removed. An absent or empty query filter means
   all enabled providers. Unknown IDs in a collection filter are ignored; a
@@ -640,12 +646,18 @@ Detect a host-reported provider error by a line with `type: "badge"` and
 `text` is a human-readable message; wording is not a stable code. There is no
 snapshot-level `error`, `success` or `status` field.
 
-Normalizing a result can preserve valid lines alongside error badges for invalid
-lines. A missing/empty `lines` result is converted into an error, not a successful
-empty measurement list. Missing authentication, thrown exceptions and unsupported
-metric types can also produce errors. An error snapshot replaces the previous
-snapshot for that account; there is no separate last-successful-data fallback in
-this response format.
+Normalizing a valid result can preserve valid lines alongside error badges for
+invalid individual fields. An empty `lines` array produces an error badge, not a
+successful empty measurement list. For malformed result structures, the JavaScript
+instance is retired and the result is replaced by an error snapshot with `plan`
+set to `null` and no `warning`. Missing authentication, thrown exceptions and
+unsupported metric types can also produce errors. An error snapshot replaces the
+previous snapshot for that account; there is no separate last-successful-data fallback in
+this response format. A plugin can itself return cached valid metrics alongside
+a handled-error warning (for example Claude after HTTP 429); those metrics belong
+to that returned result, not a host merge with an older snapshot. Uncaught
+invocation failures retire the affected JavaScript instance before a later
+refresh, without automatically restoring its previous successful metrics.
 
 An account-specific error retains that account identity. A provider-level
 initialization/discovery failure uses the default account even if that account's

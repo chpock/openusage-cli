@@ -1,5 +1,6 @@
 use openusage_cli::daemon::DaemonState;
 use openusage_cli::http_api::{self, ApiState, AvailablePlugins, LifecycleCommand, RuntimeConfig};
+use openusage_cli::plugin_engine::executor::{PluginExecutor, PluginExecutorConfig};
 use openusage_cli::plugin_engine::manifest;
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -26,13 +27,9 @@ async fn http_api_smoke_for_plugins_and_usage_refresh() {
     let plugins = load_mock_only_plugins();
     assert_eq!(plugins.len(), 1, "expected only mock plugin in test setup");
 
-    let daemon = Arc::new(DaemonState::new(
-        plugins,
-        tmp.path().to_path_buf(),
-        "0.1.0-test".to_string(),
-        None,
-        None,
-    ));
+    let executor = PluginExecutor::spawn(PluginExecutorConfig::new(tmp.path(), "0.1.0-test"))
+        .expect("plugin executor");
+    let daemon = Arc::new(DaemonState::new(plugins, executor, None));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -313,13 +310,9 @@ async fn single_provider_returns_sole_custom_account() {
         icon_data_url: "data:image/svg+xml;base64,".to_string(),
     };
 
-    let daemon = Arc::new(DaemonState::new(
-        vec![custom_plugin],
-        tmp.path().to_path_buf(),
-        "0.1.0-test".to_string(),
-        None,
-        None,
-    ));
+    let executor = PluginExecutor::spawn(PluginExecutorConfig::new(tmp.path(), "0.1.0-test"))
+        .expect("plugin executor");
+    let daemon = Arc::new(DaemonState::new(vec![custom_plugin], executor, None));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -440,13 +433,9 @@ async fn http_two_non_default_accounts_filter_and_single_provider() {
         icon_data_url: "data:image/svg+xml;base64,".to_string(),
     };
 
-    let daemon = Arc::new(DaemonState::new(
-        vec![multi_account_plugin],
-        tmp.path().to_path_buf(),
-        "0.1.0-test".to_string(),
-        None,
-        None,
-    ));
+    let executor = PluginExecutor::spawn(PluginExecutorConfig::new(tmp.path(), "0.1.0-test"))
+        .expect("plugin executor");
+    let daemon = Arc::new(DaemonState::new(vec![multi_account_plugin], executor, None));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");

@@ -2,19 +2,21 @@ use std::collections::{HashMap, HashSet};
 
 use swc_core::common::{FileName, SourceMap, sync::Lrc};
 use swc_core::ecma::ast::{
-    AssignExpr, AssignTarget, BlockStmt, Decl, Expr, ExprStmt, Lit, MemberProp, ObjectLit, Pat,
-    Prop, PropName, PropOrSpread, Script, SimpleAssignTarget, Stmt,
+    AssignExpr, AssignTarget, BlockStmt, Decl, Expr, ExprStmt, Function, Lit, MemberProp,
+    ObjectLit, Pat, Prop, PropName, PropOrSpread, Script, SimpleAssignTarget, Stmt,
 };
 use swc_core::ecma::codegen::text_writer::JsWriter;
 use swc_core::ecma::codegen::{Config as CodegenConfig, Emitter};
 use swc_core::ecma::parser::{EsSyntax, Parser, StringInput, Syntax, lexer::Lexer};
 use swc_core::ecma::visit::{VisitMut, VisitMutWith};
 
+mod expressions;
+
 #[derive(Debug, Clone)]
 pub struct TransformResult {
     pub script: String,
     pub patched_functions: Vec<String>,
-    /// Per-patched-function: the registration name (from manifest `with` field)
+    /// Registration names for callback patches; inline/expression patches have no callbacks.
     pub callback_names: Vec<String>,
 }
 
@@ -25,10 +27,29 @@ enum PatchMode {
 }
 
 #[derive(Debug, Clone)]
+enum PatchImplementation {
+    Callback { name: String, mode: PatchMode },
+    Inline(Box<Function>),
+}
+
+#[derive(Debug, Clone)]
 struct FunctionPatchSpec {
     target: String,
-    patch_function: String,
-    mode: PatchMode,
+    implementation: PatchImplementation,
+}
+
+impl FunctionPatchSpec {
+    fn callback_name(&self) -> Option<&str> {
+        match &self.implementation {
+            PatchImplementation::Callback { name, .. } => Some(name),
+            PatchImplementation::Inline(_) => None,
+        }
+    }
+}
+
+struct PatchSpecs {
+    functions: Vec<FunctionPatchSpec>,
+    expressions: Vec<expressions::ExpressionPatchSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,7 +57,7 @@ struct CompiledPatch {
     spec: FunctionPatchSpec,
     original_name: String,
     wrapper_stmts: Vec<Stmt>,
-    applied: bool,
+    matches: usize,
 }
 
 pub fn transform_plugin_script(
@@ -52,7 +73,8 @@ pub fn transform_plugin_script(
         });
     };
 
-    let Some(patch_specs) = extract_patch_specs(override_source)? else {
+    let cm: Lrc<SourceMap> = Default::default();
+    let Some(patch_specs) = extract_patch_specs(&cm, override_source)? else {
         return Ok(TransformResult {
             script: source.to_string(),
             patched_functions: vec![],
@@ -60,9 +82,9 @@ pub fn transform_plugin_script(
         });
     };
 
-    let cm: Lrc<SourceMap> = Default::default();
     let mut plugin_script = parse_script(&cm, "plugin.js", source)?;
-    let compiled_patches = compile_patches(&cm, &patch_specs)?;
+    let expression_targets = expressions::apply(&mut plugin_script, &patch_specs.expressions)?;
+    let compiled_patches = compile_patches(&cm, &patch_specs.functions)?;
 
     let mut injector = FunctionPatchInjector::new(compiled_patches);
     plugin_script.visit_mut_with(&mut injector);
@@ -75,18 +97,36 @@ pub fn transform_plugin_script(
         ));
     }
 
-    let patched_functions = injector
+    let ambiguous = injector
         .patches
         .iter()
-        .filter(|patch| patch.applied)
+        .filter(|patch| patch.matches > 1)
+        .map(|patch| patch.spec.target.as_str())
+        .collect::<Vec<_>>();
+    if !ambiguous.is_empty() {
+        return Err(format!(
+            "ambiguous AST function target(s): {}",
+            ambiguous.join(", ")
+        ));
+    }
+
+    let mut patched_functions = injector
+        .patches
+        .iter()
+        .filter(|patch| patch.matches == 1)
         .map(|patch| patch.spec.target.clone())
         .collect::<Vec<_>>();
+    for target in expression_targets {
+        if !patched_functions.contains(&target) {
+            patched_functions.push(target);
+        }
+    }
 
     let callback_names = injector
         .patches
         .iter()
-        .filter(|patch| patch.applied)
-        .map(|patch| patch.spec.patch_function.clone())
+        .filter(|patch| patch.matches == 1)
+        .filter_map(|patch| patch.spec.callback_name().map(str::to_string))
         .collect::<Vec<_>>();
 
     let script = emit_script(&cm, &plugin_script)?;
@@ -104,17 +144,19 @@ fn compile_patches(
     let mut output = Vec::with_capacity(patch_specs.len());
     for spec in patch_specs {
         let original_name = make_internal_original_name(&spec.target);
-        let wrapper_source = build_wrapper_snippet(spec, &original_name);
-        let wrapper_stmts = parse_hook_script(
-            cm,
-            &format!("patch-wrapper-{}.js", spec.target),
-            &wrapper_source,
-        )?;
+        let wrapper_stmts = match build_wrapper_snippet(spec, &original_name) {
+            Some(wrapper_source) => parse_hook_script(
+                cm,
+                &format!("patch-wrapper-{}.js", spec.target),
+                &wrapper_source,
+            )?,
+            None => Vec::new(),
+        };
         output.push(CompiledPatch {
             spec: spec.clone(),
             original_name,
             wrapper_stmts,
-            applied: false,
+            matches: 0,
         });
     }
     Ok(output)
@@ -140,7 +182,7 @@ impl FunctionPatchInjector {
     fn missing_targets(&self) -> Vec<String> {
         self.patches
             .iter()
-            .filter(|patch| !patch.applied)
+            .filter(|patch| patch.matches == 0)
             .map(|patch| patch.spec.target.clone())
             .collect()
     }
@@ -153,15 +195,21 @@ impl FunctionPatchInjector {
         let target_name = fn_decl.ident.sym.as_ref().to_string();
         let patch_idx = self.patch_by_target.get(&target_name).copied()?;
 
-        if self.patches[patch_idx].applied {
+        let patch = &mut self.patches[patch_idx];
+        patch.matches += 1;
+        if patch.matches > 1 {
             return None;
         }
-
-        let original_name = self.patches[patch_idx].original_name.clone();
-        fn_decl.ident.sym = original_name.into();
-        let injected = self.patches[patch_idx].wrapper_stmts.clone();
-        self.patches[patch_idx].applied = true;
-        Some(injected)
+        match &patch.spec.implementation {
+            PatchImplementation::Inline(function) => {
+                fn_decl.function = function.clone();
+                None
+            }
+            PatchImplementation::Callback { .. } => {
+                fn_decl.ident.sym = patch.original_name.clone().into();
+                Some(patch.wrapper_stmts.clone())
+            }
+        }
     }
 }
 
@@ -193,34 +241,48 @@ impl VisitMut for FunctionPatchInjector {
     }
 }
 
-fn extract_patch_specs(override_source: &str) -> Result<Option<Vec<FunctionPatchSpec>>, String> {
+fn extract_patch_specs(
+    cm: &Lrc<SourceMap>,
+    override_source: &str,
+) -> Result<Option<PatchSpecs>, String> {
     if override_source.trim().is_empty() {
         return Ok(None);
     }
 
-    let cm: Lrc<SourceMap> = Default::default();
-    let override_script = parse_script(&cm, "override.js", override_source)?;
+    let override_script = parse_script(cm, "override.js", override_source)?;
     let Some(manifest_obj) = find_ast_patch_manifest_object(&override_script) else {
         return Ok(None);
     };
 
     let declared_functions = collect_top_level_function_names(&override_script);
-    let specs = parse_patch_specs_from_manifest(manifest_obj)?;
+    let functions = parse_patch_specs_from_manifest(manifest_obj)?;
+    let expressions = expressions::parse_specs(cm, manifest_obj)?;
 
-    if specs.is_empty() {
-        return Err("__openusage_ast_patch.functions must not be empty".to_string());
+    if functions.is_empty() && expressions.is_empty() {
+        return Err("__openusage_ast_patch.functions or expressions must not be empty".into());
     }
-
-    for spec in &specs {
-        if !declared_functions.contains(&spec.patch_function) {
+    for spec in &functions {
+        if let Some(name) = spec.callback_name()
+            && !declared_functions.contains(name)
+        {
             return Err(format!(
                 "patch function '{}' for target '{}' is not declared at top-level in override script",
-                spec.patch_function, spec.target
+                name, spec.target
+            ));
+        }
+        if matches!(spec.implementation, PatchImplementation::Inline(_))
+            && expressions.iter().any(|rule| rule.target == spec.target)
+        {
+            return Err(format!(
+                "inline and expression patches conflict for target {}",
+                spec.target
             ));
         }
     }
-
-    Ok(Some(specs))
+    Ok(Some(PatchSpecs {
+        functions,
+        expressions,
+    }))
 }
 
 fn collect_top_level_function_names(script: &Script) -> HashSet<String> {
@@ -307,8 +369,9 @@ fn is_ast_patch_assignment_target(target: &AssignTarget) -> bool {
 }
 
 fn parse_patch_specs_from_manifest(manifest: &ObjectLit) -> Result<Vec<FunctionPatchSpec>, String> {
-    let functions_expr = get_object_property_expr(manifest, "functions")
-        .ok_or_else(|| "__openusage_ast_patch.functions is required".to_string())?;
+    let Some(functions_expr) = get_object_property_expr(manifest, "functions") else {
+        return Ok(Vec::new());
+    };
 
     let Expr::Array(array_lit) = functions_expr else {
         return Err("__openusage_ast_patch.functions must be an array".to_string());
@@ -331,8 +394,10 @@ fn parse_patch_specs_from_manifest(manifest: &ObjectLit) -> Result<Vec<FunctionP
                 }
                 FunctionPatchSpec {
                     target: target.clone(),
-                    patch_function: target,
-                    mode: PatchMode::Wrap,
+                    implementation: PatchImplementation::Callback {
+                        name: target,
+                        mode: PatchMode::Wrap,
+                    },
                 }
             }
             Expr::Object(obj) => parse_patch_spec_object(obj, idx)?,
@@ -351,10 +416,12 @@ fn parse_patch_specs_from_manifest(manifest: &ObjectLit) -> Result<Vec<FunctionP
             ));
         }
 
-        if !seen_callback_names.insert(spec.patch_function.clone()) {
+        if let Some(name) = spec.callback_name()
+            && !seen_callback_names.insert(name.to_string())
+        {
             return Err(format!(
                 "duplicate AST patch callback registration name in manifest: {}",
-                spec.patch_function
+                name
             ));
         }
 
@@ -371,6 +438,24 @@ fn parse_patch_spec_object(obj: &ObjectLit, idx: usize) -> Result<FunctionPatchS
         return Err(format!("functions[{}].target must not be empty", idx));
     }
 
+    if get_object_property_string(obj, "mode").as_deref() == Some("inline") {
+        let Some(Expr::Fn(function)) = get_object_property_expr(obj, "with") else {
+            return Err(format!(
+                "functions[{idx}].with must be an anonymous ordinary function literal"
+            ));
+        };
+        if function.ident.is_some() || function.function.is_async || function.function.is_generator
+        {
+            return Err(format!(
+                "functions[{idx}].with must be an anonymous ordinary function literal"
+            ));
+        }
+        return Ok(FunctionPatchSpec {
+            target,
+            implementation: PatchImplementation::Inline(function.function.clone()),
+        });
+    }
+
     let patch_function = get_object_property_string(obj, "with").unwrap_or_else(|| target.clone());
     if patch_function.trim().is_empty() {
         return Err(format!("functions[{}].with must not be empty", idx));
@@ -383,7 +468,7 @@ fn parse_patch_spec_object(obj: &ObjectLit, idx: usize) -> Result<FunctionPatchS
             "replace" => PatchMode::Replace,
             _ => {
                 return Err(format!(
-                    "functions[{}].mode must be 'wrap' or 'replace'",
+                    "functions[{}].mode must be 'wrap', 'replace' or 'inline'",
                     idx
                 ));
             }
@@ -392,8 +477,10 @@ fn parse_patch_spec_object(obj: &ObjectLit, idx: usize) -> Result<FunctionPatchS
 
     Ok(FunctionPatchSpec {
         target,
-        patch_function,
-        mode,
+        implementation: PatchImplementation::Callback {
+            name: patch_function,
+            mode,
+        },
     })
 }
 
@@ -454,10 +541,16 @@ fn make_internal_original_name(target: &str) -> String {
     out
 }
 
-fn build_wrapper_snippet(spec: &FunctionPatchSpec, original_name: &str) -> String {
+fn build_wrapper_snippet(spec: &FunctionPatchSpec, original_name: &str) -> Option<String> {
     let target_name = &spec.target;
-    let patch_name = &spec.patch_function;
-    match spec.mode {
+    let PatchImplementation::Callback {
+        name: patch_name,
+        mode,
+    } = &spec.implementation
+    else {
+        return None;
+    };
+    Some(match mode {
         PatchMode::Wrap => format!(
             r#"
 function {target_name}(...__openusage_args) {{
@@ -480,7 +573,7 @@ function {target_name}(...__openusage_args) {{
 }}
 "#
         ),
-    }
+    })
 }
 
 fn parse_script(cm: &Lrc<SourceMap>, name: &str, source: &str) -> Result<Script, String> {

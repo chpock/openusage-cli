@@ -1,18 +1,27 @@
 #[path = "support/hermetic.rs"]
 mod hermetic;
+#[allow(dead_code)]
+#[path = "support/shared_fixture.rs"]
+mod shared_fixture;
 
 use hermetic::HermeticPaths;
-use openusage_cli::plugin_engine::{manifest, runtime};
+use openusage_cli::{
+    config::DEFAULT_AUTH_SOURCES,
+    plugin_engine::{
+        executor::{PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions},
+        manifest,
+    },
+};
 use serde_json::{Value, json};
+use shared_fixture::SharedFixture;
 use std::fs;
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
-fn probe(
-    paths: &HermeticPaths,
-    id: &str,
-    replies: &[Value],
-    accounts: usize,
-) -> (Vec<Value>, Value) {
+fn probe(paths: &HermeticPaths, id: &str, replies: &[Value], rounds: usize) -> (Vec<Value>, Value) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut plugin = manifest::load_plugins_from_dir(&root.join("vendor/crossusage/plugins"))
         .into_iter()
@@ -21,80 +30,101 @@ fn probe(
     let source = root.join("plugin-overrides").join(format!("{id}.js"));
     fs::copy(source, paths.overrides.join(format!("{id}.js")))
         .expect("install the maintained provider correction");
-    let observation = paths.root.join("observed.json");
-    plugin.entry_script.push_str(&format!(
-        r#"
-        ;(function () {{
+    plugin.entry_script.push_str(r#"
+        ;(function () {
             var ctx = globalThis.__openusage_ctx;
-            var replies = {replies};
-            var path = {path};
-            var observed = {{requests: [], writes: 0}};
+            var nativeCall = globalThis.__fixture_native_call;
+            function call(command) {
+                var result = JSON.parse(nativeCall(JSON.stringify(command)));
+                if (!result.ok) throw new Error(result.error);
+                return result.value;
+            }
             var write = ctx.host.fs.writeText;
-            function persist() {{ write(path, JSON.stringify(observed)); }}
-            ctx.host.fs.writeText = function (path, value) {{
-                observed.writes += 1;
-                persist();
+            ctx.host.fs.writeText = function (path, value) {
+                call({op:'record', kind:'write', value:{path:path, text:value}});
                 return write(path, value);
-            }};
-            ctx.host.http.request = function (request) {{
-                observed.requests.push(request);
-                persist();
-                if (!replies.length) throw new Error("Unexpected fixture request");
-                return replies.shift();
-            }};
+            };
+            ctx.host.http.request = function (request) {
+                call({op:'record', kind:'request', value:request});
+                var reply = call({op:'responseShift', pool:'http'});
+                if (!reply) throw new Error('Unexpected fixture request');
+                return reply;
+            };
             var previous = globalThis.__openusage_plugin.probe;
-            globalThis.__openusage_plugin.probe = function (ctx) {{
-                try {{
+            globalThis.__openusage_plugin.probe = function (ctx) {
+                try {
                     var result = previous(ctx);
-                    result.lines.push(ctx.line.progress({{
-                        label: "Independent USD", used: 1.25, limit: 10,
-                        format: {{kind: "dollars"}}
-                    }}));
+                    result.lines.push(ctx.line.progress({
+                        label:'Independent USD', used:1.25, limit:10, format:{kind:'dollars'}
+                    }));
                     return result;
-                }} finally {{
-                    observed.centsFormatter = ctx.fmt.dollars(125);
-                    persist();
-                }}
-            }};
-            if ({accounts} > 1) {{
-                globalThis.__openusage_plugin.discoverAccounts = function () {{
-                    var accounts = [];
-                    for (var i = 0; i < {accounts}; i++) accounts.push({{id: "fixture-" + i}});
-                    return accounts;
-                }};
-            }}
-        }})();
-        "#,
-        replies = serde_json::to_string(replies).unwrap(),
-        path = serde_json::to_string(&observation.to_string_lossy()).unwrap(),
-    ));
-    let result = runtime::run_probe_in_sandbox(
-        &plugin,
-        &paths.app_data,
-        "test",
-        Some(&paths.overrides),
-        &paths.root,
+                } finally {
+                    call({op:'record', kind:'log', value:JSON.stringify({centsFormatter:ctx.fmt.dollars(125)})});
+                }
+            };
+        })();
+    "#);
+    let fixture = SharedFixture::default();
+    let observations = fixture.clone();
+    let seed = format!(
+        "globalThis.__test_state = {};",
+        json!({"responses":{"http":replies}})
     );
-    let recorded = fs::read_to_string(observation).unwrap_or_else(|error| {
-        panic!(
-            "probe did not reach fixture observation: {error}; outputs: {:?}",
-            result.outputs
-        )
-    });
-    let observed: Value = serde_json::from_str(&recorded).unwrap();
-    assert_eq!(
-        observed["writes"], 0,
+    let initializations = Arc::new(AtomicU64::new(0));
+    let sandbox =
+        SandboxExecutorOptions::new(&paths.root).with_before_plugin(Arc::new(move |ctx| {
+            ctx.eval::<(), _>(seed.as_str())
+                .map_err(|error| error.to_string())?;
+            let instance = initializations.fetch_add(1, Ordering::SeqCst) + 1;
+            if !fixture.is_initialized() {
+                fixture.initialize_from_setup(ctx)?;
+            }
+            fixture.attach(ctx, instance)
+        }));
+    let executor = PluginExecutor::spawn(
+        PluginExecutorConfig::new(&paths.app_data, "test")
+            .with_plugin_overrides_dir(Some(paths.overrides.clone()))
+            .with_sandbox(sandbox),
+    )
+    .expect("sandboxed persistent metric executor");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut outputs = Vec::new();
+    for _ in 0..rounds {
+        let result = runtime
+            .block_on(executor.refresh(plugin.clone(), DEFAULT_AUTH_SOURCES.to_vec()))
+            .expect("persistent metric refresh");
+        assert_eq!(result.outputs.len(), 1, "one native account per refresh");
+        outputs.extend(
+            result
+                .outputs
+                .iter()
+                .map(|output| serde_json::to_value(output).unwrap()),
+        );
+    }
+    runtime
+        .block_on(executor.close())
+        .expect("close metric executor");
+    let observed = observations.snapshot().unwrap();
+    assert!(
+        observed["writes"].as_array().unwrap().is_empty(),
         "native credentials must not be written"
     );
+    let formatters = observed["logs"].as_array().unwrap();
     assert_eq!(
-        observed["centsFormatter"], 1.25,
-        "shared formatter still accepts cents"
+        formatters.len(),
+        rounds,
+        "every probe checks the independent formatter"
     );
-    let outputs = result
-        .outputs
-        .iter()
-        .map(|output| serde_json::to_value(output).unwrap())
-        .collect();
+    for formatter in formatters {
+        let formatter: Value = serde_json::from_str(formatter.as_str().unwrap()).unwrap();
+        assert_eq!(
+            formatter["centsFormatter"], 1.25,
+            "shared formatter still accepts cents"
+        );
+    }
     (outputs, observed)
 }
 
@@ -337,9 +367,26 @@ fn deepseek_override_preserves_usd_priority_and_per_probe_currency() {
             json!({"kind":"currency", "currency":"CNY"})
         )]
     );
-    for (i, output) in outputs.iter().enumerate() {
-        assert_eq!(output["account"]["id"], format!("fixture-{i}"));
+    for output in &outputs {
+        assert_eq!(output["account"]["id"], "default");
     }
+    let request_instances: Vec<_> = observed["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "request")
+        .map(|event| event["instanceId"].as_u64().unwrap())
+        .collect();
+    assert_eq!(request_instances.len(), 4);
+    assert_eq!(
+        request_instances[0], request_instances[1],
+        "currency changes inside the retained instance"
+    );
+    assert_eq!(request_instances[1], request_instances[2]);
+    assert_ne!(
+        request_instances[2], request_instances[3],
+        "the uncaught balance error retires its instance"
+    );
     assert_requests(
         &observed,
         &["https://api.deepseek.com/user/balance"; 4],

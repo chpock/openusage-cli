@@ -112,7 +112,7 @@ fn sdk(paths: &hermetic::HermeticPaths, body: &str) -> Value {
 }
 
 pub(super) fn events() -> Vec<(&'static str, PathBuf)> {
-    scan::EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()))
+    std::mem::take(&mut *scan::EVENTS.lock().unwrap())
 }
 pub(super) fn paths_for(events: &[(&str, PathBuf)], kind: &str) -> Vec<PathBuf> {
     events

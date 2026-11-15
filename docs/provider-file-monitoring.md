@@ -6,11 +6,13 @@ file changes, the daemon automatically refreshes the affected providers.
 
 ## Purpose
 
-The upstream CrossUsage plugin model is stateless: every probe runs from scratch
-and does its own I/O.  Provider file monitoring does not reduce the number of
-file reads per probe; rather, it provides reactive targeted refresh so that
-when a credential or configuration file changes on disk, the daemon can update
-its cached usage data without waiting for the next scheduled interval.
+`openusage-cli` keeps a separate initialized JavaScript instance per account.
+Discovery and credential routing are refreshed before account probes, while
+plugin-local caches and request throttles can survive. Provider file monitoring
+provides reactive targeted refresh when a credential or configuration file
+changes, without waiting for the scheduled interval. It does not bypass plugin
+throttling or guarantee a new usage request, and discovery can still perform I/O
+when a probe returns plugin-cached data.
 
 This is separate from the **daemon restart watcher**, which monitors plugins,
 config, and binary files for the purpose of restarting the daemon process.  The
@@ -24,7 +26,7 @@ triggers targeted cache refreshes without restarting the daemon.
 
 ```js
 /**
- * Register an exact file dependency for the current probe.
+ * Register an exact file dependency for the current provider refresh.
  *
  * @param {string} path - File path (absolute, relative, or tilde-prefixed).
  * @returns {boolean} - `true` when the path is accepted and recorded,
@@ -47,9 +49,11 @@ ctx.host.fs.subscribeFile(path) -> boolean
 
 ### Deduplication
 
-The same path may be declared multiple times within a single probe.  Only the
-first declaration is recorded; subsequent calls are no-ops.  This applies across
-plugin entry script evaluation, override evaluation, and the `probe()` call.
+The same path may be declared by coordinator discovery, selected-account
+preparation, compatibility-fallback discovery and multiple probes in one provider refresh. The first current-round existence
+observation is retained when these declarations are combined. Each initialized
+instance separately owns its evaluation-time paths even when another instance
+declares the same path.
 
 ### Declaration-time existence
 
@@ -57,20 +61,40 @@ Each subscription records whether the file existed (was `stat`-able) at the
 moment `subscribeFile` was called.  After replacement is installed, the actor
 compares the recorded existence with the current state.  If they differ, it
 queues a debounced refresh.  This covers both an absent file created during the
-gap and a present file removed during the gap.
+gap and a present file removed during the gap. Evaluation-time dependency paths
+are re-sampled before subsequent invocations; their existence is not frozen at
+first evaluation.
 
 ### When to call
 
-Every probe creates a fresh QuickJS runtime.  Subscriptions are collected per
-probe and reset before the next probe.  Dependencies may be declared during:
+Plugin and override evaluation runs once per initialized instance. Dependencies
+may be declared during:
 
-- **Plugin entry script evaluation** (top-level code before `probe()` is called)
-- **Override script evaluation** (top-level code in the override file)
-- **The `probe()` function itself**
+- **Plugin or override evaluation**: retained for that instance and re-declared
+  with current existence before later invocations.
+- **`discoverAccounts()`, `prepareAccount()` or `probe()`**: collected afresh for
+  the current provider refresh, not accumulated across historical invocations.
 
-If a file does not exist yet but may be created later, declare it at
-initialisation time so the monitor watches its parent directory for creation
-events.
+The published list combines coordinator and participating account dependencies,
+including declarations made before an error. Retiring an account removes its
+account-only paths on the next replacement but preserves paths still declared by
+other instances. Empty discovery/source selection still retains coordinator
+candidates needed to notice account creation.
+
+If authoritative discovery fails, account instances remain dormant and no account
+probes run. Only the failed coordinator's current declarations are published;
+account-only dependencies are not watched again until valid discovery resumes.
+Recovery can be triggered by a coordinator dependency change or a scheduled
+refresh. A normally returned native Claustrum source error is narrower: its
+accounts stay dormant with cleared authorization, their previously declared
+paths remain in the combined list, and unrelated enabled sources still run.
+Dormant paths are re-sampled for current existence without executing account
+JavaScript, so an already observed deletion cannot trigger repeated refreshes.
+Successful empty inventory, absent enrollment or disabled selection retires those
+accounts and removes their account-only paths.
+
+If a file does not exist yet but may be created later, declare it during
+evaluation so the monitor watches its parent directory for creation events.
 
 ### Example
 
@@ -102,16 +126,24 @@ During `DaemonState::refresh`, each provider goes through this sequence:
 
 1. **ClearProvider**: the daemon sends a `ClearProvider` command to the monitor
    actor, removing all previous file subscriptions for this provider.  The
-   daemon awaits the acknowledgement before proceeding to the probe.
-2. **Probe**: the plugin's `probe()` function runs.  Any `subscribeFile` calls
-   during this phase are collected into a per-probe list.
+   daemon awaits the acknowledgement before proceeding to discovery/probes.
+2. **Discovery and probes**: retained instances re-declare evaluation-time paths
+   with current existence, then run coordinator discovery, enabled-account
+   preparation (or compatibility local discovery) and probes. Dynamic declarations
+   are collected for this refresh.
 3. **ReplaceProvider**: the daemon sends a `ReplaceProvider` command with the
-   collected subscription list.  The monitor actor replaces the provider's
+   combined subscription list. The monitor actor replaces the provider's
    subscriptions.  Individual file paths whose watch installation fails are
    silently skipped; the remaining paths are still registered.  The daemon
    awaits the acknowledgement.
-4. **Cache**: the probe output is stored in the cache regardless of whether the
-   monitor commands succeeded or failed.
+4. **Cache**: this provider's output replaces its cache vector, including an empty
+   result, before the next provider starts. Monitor failures do not prevent it.
+
+Waiting for refresh serialization is cancellable. Once acquired, one owned task
+holds serialization through execution and both publication steps, independently
+of its caller. Stop rejects new refreshes and releases waiting HTTP callers;
+HTTP and accepted-work draining share a five-second deadline. After expiry,
+process exit or reexec may interrupt unfinished plugin or credential work.
 
 ### Error handling
 
@@ -124,8 +156,9 @@ registered.
 
 ### Empty replacement
 
-If a probe declares no files (no `subscribeFile` calls), the `ReplaceProvider`
-command carries an empty file list.  This removes all previous subscriptions for
+If no retained evaluation-time paths or current discovery/probe declarations
+contribute files, the `ReplaceProvider` command carries an empty file list.
+This removes all previous subscriptions for
 that provider, so the provider will no longer receive targeted refreshes from
 file changes.
 

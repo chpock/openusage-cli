@@ -66,7 +66,10 @@ fn claustrum_accounts_keep_sources_and_credentials_separate() {
                 }));
             }
         }
-        assert_eq!(observation["vaultDiscovery"], 1);
+        assert_eq!(
+            observation["vaultDiscovery"], 1,
+            "account preparation must not rediscover Claustrum accounts"
+        );
         assert_eq!(
             observation["vaultReads"],
             json!(["account:work", "account:personal"])
@@ -177,7 +180,10 @@ fn claustrum_read_and_discovery_failures_do_not_fall_back() {
         );
         let accounts = from_vault(&outputs);
         assert_eq!(accounts.len(), 1, "{id}: {outputs:?}");
-        assert!(error(accounts[0]).unwrap().contains("unavailable"));
+        assert!(
+            error(accounts[0]).unwrap().contains("unavailable"),
+            "{id}: {outputs:?}"
+        );
         assert_eq!(observation["vaultReads"], json!([]));
         assert_eq!(outputs.len(), 2, "native account must survive: {outputs:?}");
     }
@@ -563,15 +569,18 @@ fn claustrum_registration_subscription_survives_daemon_clear_discover_replace() 
     let token_path = openusage_cli::claustrum::token_path().unwrap();
     assert!(!token_path.exists());
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        use openusage_cli::plugin_engine::executor::{
+            PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions,
+        };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let state = DaemonState::new(
-            plugins,
-            paths.app_data.clone(),
-            "test".into(),
-            Some(paths.overrides.clone()),
-            Some(tx),
+        let executor = PluginExecutor::spawn(
+            PluginExecutorConfig::new(&paths.app_data, "test")
+                .with_plugin_overrides_dir(Some(paths.overrides.clone()))
+                .with_sandbox(SandboxExecutorOptions::new(&paths.root)),
         )
-        .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
+        .expect("sandboxed plugin executor");
+        let state = DaemonState::new(plugins, executor, Some(tx))
+            .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
         let monitor = tokio::spawn(async move {
             for _ in PROVIDERS {
                 let ProviderWatchCommand::ClearProvider { provider_id, ack } =
@@ -614,22 +623,20 @@ fn real_protocol_selects_mapped_openrouter_keys_without_trusting_the_record_name
     ) else {
         return;
     };
+    fn mapped_inventory() -> Value {
+        let mut response = inventory();
+        let mut key = response["result"]["credentials"][2].take();
+        let mut opaque = key.clone();
+        key["id"] = json!("router-team");
+        key["type"] = json!("unknown");
+        key["provider_ids"] = json!(["openrouter"]);
+        opaque["id"] = json!("apikey:openrouter:opaque");
+        opaque.as_object_mut().unwrap().remove("auth_method");
+        response["result"]["credentials"] = json!([key, opaque]);
+        response
+    }
     let peer = claustrum_peer::Peer::start(vec![
-        (
-            "credential.list_scoped",
-            Box::new(|_| {
-                let mut response = inventory();
-                let mut key = response["result"]["credentials"][2].take();
-                let mut opaque = key.clone();
-                key["id"] = json!("router-team");
-                key["type"] = json!("unknown");
-                key["provider_ids"] = json!(["openrouter"]);
-                opaque["id"] = json!("apikey:openrouter:opaque");
-                opaque.as_object_mut().unwrap().remove("auth_method");
-                response["result"]["credentials"] = json!([key, opaque]);
-                response
-            }),
-        ),
+        ("credential.list_scoped", Box::new(|_| mapped_inventory())),
         (
             "credential.get_scoped",
             Box::new(|params| {

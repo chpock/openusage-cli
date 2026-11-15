@@ -6,19 +6,61 @@ globalThis.__openusage_ast_patch = {
     { target: "needsRefresh", with: "patchNeedsRefresh", mode: "wrap" },
     { target: "fetchUsage", with: "patchFetchUsage", mode: "wrap" },
     { target: "queryTokenUsage", with: "patchQueryTokenUsage", mode: "wrap" },
+    {
+      target: "lookupLivePlan",
+      mode: "inline",
+      with: function (ctx, accessToken, oauth) {
+        var binding = credentialLoginKey(ctx, oauth) + "\0" + String(accessToken);
+        if (lookupLivePlan.retryBinding !== binding) {
+          lookupLivePlan.retryBinding = binding;
+          lookupLivePlan.retryUntilMs = 0;
+        }
+        if (cachedLivePlanTokenKey === accessToken) return cachedLivePlan;
+        if (ctx.host.time.monotonicMs() < lookupLivePlan.retryUntilMs) return null;
+        try {
+          var response = fetchProfile(ctx, accessToken);
+          if (!response || response.status < 200 || response.status >= 300) {
+            if (response && response.status === 429) {
+              var seconds = parseRetryAfterSeconds(response.headers);
+              if (seconds !== null) {
+                lookupLivePlan.retryUntilMs = ctx.host.time.monotonicMs() + seconds * 1000;
+              }
+            }
+            ctx.host.log.warn("profile fetch failed: status=" + String(response && response.status));
+            return null;
+          }
+          var profile = ctx.util.tryParseJson(response.bodyText);
+          if (!profile || typeof profile !== "object" || Array.isArray(profile)) {
+            ctx.host.log.warn("profile fetch failed: invalid profile response");
+            return null;
+          }
+          cachedLivePlan = formatLivePlan(ctx, profile, oauth);
+          cachedLivePlanTokenKey = accessToken;
+          lookupLivePlan.retryUntilMs = 0;
+        } catch (error) {
+          ctx.host.log.warn("profile fetch failed: " + String(error));
+        }
+        return cachedLivePlan;
+      },
+    },
+  ],
+  expressions: [
+    { target: "probe", match: "Date.now()", with: "ctx.host.time.monotonicMs()", count: 1 },
+    { target: "probe", match: "nowMs + backoffMs", with: "ctx.host.time.monotonicMs() + backoffMs", count: 1 },
   ],
 };
 
 globalThis.__openusage_function_overrides = {
   functions: [
     { target: "discoverAccounts", with: "patchDiscoverAccounts", mode: "replace" },
+    { target: "prepareAccount", with: "patchPrepareAccount", mode: "replace" },
   ],
 };
 
 var patchLoadCredentials = (function () {
   var sources = [
-    { id: "opencode-0", origin: "opencode", name: "OpenCode", path: "~/.local/share/opencode/auth.json" },
-    { id: "pi-0", origin: "pi", name: "Pi", path: "~/.pi/agent/auth.json" },
+    { id: "opencode-0", origin: "opencode", name: "OpenCode", path: "~/.local/share/opencode/auth.json", preparationRef: "opencode:anthropic" },
+    { id: "pi-0", origin: "pi", name: "Pi", path: "~/.pi/agent/auth.json", preparationRef: "pi:anthropic" },
   ];
   var routes = {};
 
@@ -28,6 +70,18 @@ var patchLoadCredentials = (function () {
 
   function nonEmpty(value) {
     return typeof value === "string" && value.trim().length > 0;
+  }
+
+  function nativePreparationRef(id) {
+    return "native:" + JSON.stringify(id);
+  }
+
+  function tagNativeDescriptor(descriptor) {
+    if (!isObject(descriptor)) return descriptor;
+    var tagged = Object.assign({}, descriptor);
+    if (tagged.origin === undefined || tagged.origin === null) tagged.origin = "native";
+    if (tagged.origin === "native") tagged.preparationRef = nativePreparationRef(tagged.id);
+    return tagged;
   }
 
   function validate(entry, source) {
@@ -72,8 +126,13 @@ var patchLoadCredentials = (function () {
   globalThis.patchDiscoverAccounts = function (ctx, original) {
     routes = {};
     var accounts = original ? original(ctx) : [
-      { id: "default", errorPolicy: "hide-if-other-account" },
+      { id: "default", origin: "native", preparationRef: nativePreparationRef("default"), errorPolicy: "hide-if-other-account" },
     ];
+    if (original && Array.isArray(accounts)) {
+      for (var nativeIndex = 0; nativeIndex < accounts.length; nativeIndex++) {
+        accounts[nativeIndex] = tagNativeDescriptor(accounts[nativeIndex]);
+      }
+    }
     for (var i = 0; i < sources.length; i++) {
       var source = sources[i];
       var route = { source: source };
@@ -85,7 +144,7 @@ var patchLoadCredentials = (function () {
         route.error = error;
       }
       routes[source.id] = route;
-      accounts.push({ id: source.id, origin: source.origin, name: source.name });
+      accounts.push({ id: source.id, origin: source.origin, name: source.name, preparationRef: source.preparationRef });
     }
     if (ctx.host.claustrum) {
       try {
@@ -94,7 +153,7 @@ var patchLoadCredentials = (function () {
           var entry = entries[j];
           var id = "claustrum:" + entry.credentialId;
           routes[id] = { source: { origin: "claustrum" }, credentialId: entry.credentialId };
-          accounts.push({ id: id, origin: "claustrum", name: entry.name });
+          accounts.push({ id: id, origin: "claustrum", name: entry.name, preparationRef: entry.credentialId });
         }
       } catch (error) {
         routes["claustrum-error"] = { error: String(error) };
@@ -102,6 +161,62 @@ var patchLoadCredentials = (function () {
       }
     }
     return accounts;
+  };
+
+  globalThis.patchPrepareAccount = function (ctx, descriptor) {
+    if (!isObject(descriptor) || typeof descriptor.id !== "string" || !descriptor.id) {
+      throw "Invalid account preparation descriptor.";
+    }
+    delete routes[descriptor.id];
+    if (descriptor.origin === "claustrum" && descriptor.id === "claustrum-error" &&
+        (descriptor.preparationRef === undefined || descriptor.preparationRef === null)) {
+      routes[descriptor.id] = { error: "Claustrum is unavailable." };
+      return Object.assign({}, descriptor);
+    }
+    if (descriptor.origin === "native" && descriptor.id === "default" &&
+        descriptor.preparationRef === nativePreparationRef(descriptor.id)) {
+      return Object.assign({}, descriptor);
+    }
+    for (var sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+      var source = sources[sourceIndex];
+      if (descriptor.preparationRef !== source.preparationRef) continue;
+      if (descriptor.id !== source.id || descriptor.origin !== source.origin) {
+        throw "Claude account routing metadata changed.";
+      }
+      var selected;
+      try {
+        var doc = readDocument(ctx, source);
+        if (!doc || doc.anthropic === undefined) {
+          throw source.name + " anthropic credentials are no longer available.";
+        }
+        selected = validate(doc.anthropic, source);
+      } catch (error) {
+        routes[source.id] = { source: source, error: String(error) };
+        return {
+          id: source.id,
+          origin: source.origin,
+          name: source.name,
+          preparationRef: source.preparationRef
+        };
+      }
+      routes[source.id] = { source: source };
+      selectEntry(routes[source.id], selected);
+      return {
+        id: source.id,
+        origin: source.origin,
+        name: source.name,
+        preparationRef: source.preparationRef
+      };
+    }
+    if (descriptor.origin === "claustrum" && typeof descriptor.preparationRef === "string" &&
+        descriptor.preparationRef.length > 0 && descriptor.id === "claustrum:" + descriptor.preparationRef) {
+      routes[descriptor.id] = {
+        source: { origin: "claustrum" },
+        credentialId: descriptor.preparationRef
+      };
+      return Object.assign({}, descriptor);
+    }
+    throw "Account has no valid preparation selector.";
   };
 
   function readVaultCredential(ctx, route) {
@@ -197,7 +312,7 @@ var patchLoadCredentials = (function () {
 
   globalThis.patchNeedsRefresh = function (original, ctx, oauth, nowMs) {
     var route = routes[ctx.account.id];
-    return route && route.source && route.source.origin === "claustrum" ? false : original(ctx, oauth, nowMs);
+    return route && route.source && route.source.origin === "claustrum" ? false : original(ctx, oauth, Date.now());
   };
 
   globalThis.patchFetchUsage = function (original, ctx, token) {
@@ -225,6 +340,8 @@ var patchLoadCredentials = (function () {
   }
   return globalThis.patchLoadCredentials;
 })();
+var patchDiscoverAccounts = globalThis.patchDiscoverAccounts;
+var patchPrepareAccount = globalThis.patchPrepareAccount;
 
 var patchSaveCredentials = (function () { return globalThis.patchSaveCredentials; })();
 var patchRefreshToken = (function () { return globalThis.patchRefreshToken; })();

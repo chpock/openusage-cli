@@ -153,10 +153,78 @@ The host remains probe-only. Upstream's GUI account store, historical usage
 persistence, post-probe ingestion and state-changing plugin actions are not
 exposed. There is no successful no-op API claiming those features exist.
 
-Both hosts recreate JavaScript runtime state for each provider invocation;
-module-local request throttling does not persist across refreshes. Our existing
-per-operation timeouts remain in force rather than adopting upstream's aggregate
-probe deadline. Helper-local budgets do not imply a total probe bound.
+Unlike the pinned upstream host, `openusage-cli` retains an initialized JavaScript
+runtime/context for each account for the lifetime of its daemon or local query
+session. Plugin and override scripts are evaluated once per instance. Account
+state is isolated; changing presentation metadata does not reset it, while
+removing an account retires its instance. Independent local queries start new
+sessions and do not share JavaScript state with previous processes.
+
+Module-local caches, minimum request intervals and handled rate-limit backoff now
+survive refreshes. `refresh=true`, file-triggered refresh and past-reset retries
+refresh snapshots but do not force a new upstream request through those plugin
+rules. In particular, Claude can return its previous usage values with its own
+rate-limit warning after a handled 429. There is no generic Rust last-successful
+snapshot fallback or host-generated stale-data field.
+
+Discovery runs once per refresh in a separate persistent coordinator. Maintained
+authentication adapters implement `prepareAccount(ctx, descriptor)` to reread only
+the selected source and rebuild that instance's private route. The core validates
+the returned routing identity and private `preparationRef`; changing the physical
+selection retires only that account, without changing its public ID. Preparation
+never transfers credentials or arbitrary JavaScript state between contexts.
+Discovery-only plugins retain account-local discovery as a compatibility fallback
+(up to one coordinator plus 32 local enumerations). Legacy providers without
+discovery reuse one default-account instance.
+
+Native Claustrum discovery passes only its fresh binding metadata to prepared
+accounts, restricted to the selected raw credential ID. Actual credential reads
+still check live paths and server authorization. A native source failure clears
+all old authority and leaves its instances dormant: no preparations, probes or
+credential RPCs run for them, and the current source-error snapshot replaces
+rather than republishes their metrics. Successful empty inventory, absent
+enrollment or disabled source selection removes them normally. This can retain
+up to 32 dormant vault instances alongside the current account set; the normal
+32-descriptor validation limit is unchanged. Deleted routing-key statistics are
+merged into bounded aggregate counters rather than retained as historical keys.
+
+All JavaScript objects remain on one owning OS thread; provider refreshes remain
+serialized. Current time and file-dependency observations are refreshed without
+replacing captured host objects. An uncaught invocation failure retires the
+affected instance; a later refresh initializes it again rather than reusing
+partially mutated state. A normally returned handled HTTP error does not itself
+retire an instance. Returned Promises are resolved and ready jobs drained before
+result decoding. Property access during decoding can also throw or enqueue jobs;
+those effects must finish successfully before publication and reuse. A property
+lookup exception stops decoding immediately, before another getter can replace
+or clear it. A non-object result, absent/non-array `lines`, or a non-object
+`lines` element retires that instance as a malformed result. Empty `lines`,
+returned Error badges and individual-field validation retain their existing
+normalization behavior. Missing or incorrectly typed optional fields keep their
+existing defaults or omissions. This does not claim every dormant Promise has
+settled. An uncaught ready-job exception,
+including one encountered while waiting for a returned Promise or after decoding,
+discards the candidate result and retires the instance without executing
+abandoned work to recover a successful result.
+
+Unexpected loss of the owning thread is a fatal executor error, not an ordinary
+provider error: the daemon exits unsuccessfully rather than serving indefinitely
+with a dead executor. The installed systemd unit can restart it; standalone mode
+requires a manual restart. Orderly close and a cancelled caller are not fatal
+owner failures. After refresh acquires serialization, its owned task completes
+execution, subscriptions and cache publication even if its caller is cancelled.
+Each completed provider is published before the next provider starts. Stop closes
+refresh admission and releases HTTP refresh waiters; HTTP and accepted-refresh
+draining share a five-second deadline. On expiry, process exit or reexec may
+interrupt unfinished plugin work, OAuth renewal or credential writes. This adds
+no atomic credential-persistence guarantee. Config, plugin and override changes still require the existing
+full-process restart path; without restart watching they require manual restart.
+
+Our existing per-operation timeouts remain in force rather than adopting
+upstream's aggregate probe deadline. Helper-local budgets do not imply a total
+probe bound, and compatibility-fallback discovery has no new aggregate timeout. Draining ready
+JavaScript jobs has no job-count or time limit; a self-replenishing queue can
+block the owning thread just as an infinite synchronous loop can.
 
 Diagnostic copies redact known cookie pairs, Devin tokens, plaintext email,
 account paths/query parameters and identity fields in addition to the previous

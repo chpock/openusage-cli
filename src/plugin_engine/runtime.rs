@@ -1,9 +1,8 @@
 use crate::config::{AuthSource, DEFAULT_AUTH_SOURCES};
-use crate::plugin_engine::host_api;
 use crate::plugin_engine::manifest::LoadedPlugin;
 use crate::plugin_engine::override_lifecycle;
 use rquickjs::object::Property;
-use rquickjs::{Array, Context, Ctx, Error, Object, Runtime, Value};
+use rquickjs::{Array, Ctx, Error, Object, Value};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -209,101 +208,24 @@ pub fn run_probe_in_sandbox_with_auth_sources(
     sandbox_root: &Path,
     auth_sources: &[AuthSource],
 ) -> ProbeResult {
-    let subs = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let fallback_subs = Arc::clone(&subs);
-    let fallback = ProbeResult {
-        outputs: vec![error_output(plugin, "runtime error".to_string())],
-        subscriptions: std::mem::take(&mut *fallback_subs.lock().unwrap()),
-    };
-
-    let rt = match Runtime::new() {
-        Ok(rt) => rt,
-        Err(_) => return fallback,
-    };
-
-    let ctx = match Context::full(&rt) {
-        Ok(ctx) => ctx,
-        Err(_) => return fallback,
-    };
-
-    let plugin_id = plugin.manifest.id.clone();
-    let override_script = match load_plugin_override(plugin, plugin_overrides_dir) {
-        Ok(value) => value,
-        Err(err) => {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    format!("plugin override failed: {}", err),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-    };
-
-    let override_source = override_script
-        .as_ref()
-        .map(|loaded| loaded.script.as_str());
-
-    ctx.with(|ctx| {
-        let subs_pass = Arc::clone(&subs);
-        if host_api::inject_host_api_in_sandbox(
-            &ctx,
-            &plugin_id,
-            app_data_dir,
-            app_version,
-            subs_pass,
-            sandbox_root,
-        )
-        .is_err()
-        {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    "host api injection failed".to_string(),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-
-        if host_api::patch_http_wrapper(&ctx).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    "http wrapper patch failed".to_string(),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-
-        if host_api::inject_utils(&ctx).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(plugin, "utils injection failed".to_string())],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-
-        execute_provider_in_context(
-            &ctx,
-            plugin,
-            override_source,
-            &subs,
-            auth_sources,
-            None,
-            None,
-        )
-    })
+    let config = super::executor::PluginExecutorConfig::new(
+        app_data_dir.to_path_buf(),
+        app_version.to_string(),
+    )
+    .with_plugin_overrides_dir(plugin_overrides_dir.map(Path::to_path_buf))
+    .with_sandbox(super::executor::SandboxExecutorOptions::new(
+        sandbox_root.to_path_buf(),
+    ));
+    super::executor::run_once_blocking(config, plugin, auth_sources)
 }
+/// Low-level compatibility entrypoint for a caller-owned JavaScript context.
 ///
-/// This is the production probe path used by the test harness. It:
-/// 1. Runs the override lifecycle (AST transform + plugin eval + override bootstrap/eval)
-/// 2. Looks up `__openusage_plugin` and `probe`
-/// 3. Checks for `discoverAccounts` capability
-/// 4. Runs single-account or discovery-mode probe
-/// 5. Returns the result with collected subscriptions
+/// This re-evaluates the lifecycle and shares the supplied context across discovered
+/// accounts. It does not provide persistent account isolation. The daemon and the
+/// one-shot helpers use PluginExecutor instead.
 ///
-/// The caller is responsible for host API injection and context setup.
-/// Optional `before_plugin` and `after_lifecycle` hooks are forwarded to
-/// `override_lifecycle::run_lifecycle`.
+/// The caller supplies host APIs and context setup. Hooks are forwarded to the
+/// canonical override lifecycle.
 #[allow(clippy::type_complexity)]
 pub fn execute_provider_in_context<'js>(
     ctx: &Ctx<'js>,
@@ -475,94 +397,12 @@ pub fn run_probe_with_auth_sources(
     plugin_overrides_dir: Option<&Path>,
     auth_sources: &[AuthSource],
 ) -> ProbeResult {
-    let subs = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let fallback_subs = Arc::clone(&subs);
-    let fallback = ProbeResult {
-        outputs: vec![error_output(plugin, "runtime error".to_string())],
-        subscriptions: std::mem::take(&mut *fallback_subs.lock().unwrap()),
-    };
-
-    let rt = match Runtime::new() {
-        Ok(rt) => rt,
-        Err(_) => return fallback,
-    };
-
-    let ctx = match Context::full(&rt) {
-        Ok(ctx) => ctx,
-        Err(_) => return fallback,
-    };
-
-    let plugin_id = plugin.manifest.id.clone();
-    let app_data = app_data_dir.to_path_buf();
-    let override_script = match load_plugin_override(plugin, plugin_overrides_dir) {
-        Ok(value) => value,
-        Err(err) => {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    format!("plugin override failed: {}", err),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-    };
-
-    let override_source = override_script
-        .as_ref()
-        .map(|loaded| loaded.script.as_str());
-
-    ctx.with(|ctx| {
-        let subs_pass = Arc::clone(&subs);
-        if host_api::inject_host_api(&ctx, &plugin_id, &app_data, app_version, subs_pass).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    "host api injection failed".to_string(),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-        if host_api::patch_http_wrapper(&ctx).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    "http wrapper patch failed".to_string(),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-        if host_api::patch_ls_wrapper(&ctx).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(plugin, "ls wrapper patch failed".to_string())],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-        if host_api::patch_ccusage_wrapper(&ctx).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    "ccusage wrapper patch failed".to_string(),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-        if host_api::inject_utils(&ctx).is_err() {
-            return ProbeResult {
-                outputs: vec![error_output(plugin, "utils injection failed".to_string())],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-
-        execute_provider_in_context(
-            &ctx,
-            plugin,
-            override_source,
-            &subs,
-            auth_sources,
-            None,
-            None,
-        )
-    })
+    let config = super::executor::PluginExecutorConfig::new(
+        app_data_dir.to_path_buf(),
+        app_version.to_string(),
+    )
+    .with_plugin_overrides_dir(plugin_overrides_dir.map(Path::to_path_buf));
+    super::executor::run_once_blocking(config, plugin, auth_sources)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -610,7 +450,8 @@ fn run_single_account_probe<'js>(
         }
     };
 
-    let output = build_plugin_output(&result, plugin_id, display_name, icon_url, None);
+    let output = build_plugin_output(&result, plugin_id, display_name, icon_url, None)
+        .unwrap_or_else(|error| error_output(plugin, error.into_message(ctx)));
 
     ProbeResult {
         outputs: vec![output],
@@ -632,9 +473,8 @@ fn run_discovery_mode<'js>(
     icon_url: &str,
     auth_sources: &[AuthSource],
 ) -> ProbeResult {
-    // Call discoverAccounts with the base context.
     let discovery_result_value: Value = match discover_fn.call((base_ctx.clone(),)) {
-        Ok(r) => r,
+        Ok(value) => value,
         Err(_) => {
             return ProbeResult {
                 outputs: vec![error_output(
@@ -647,21 +487,20 @@ fn run_discovery_mode<'js>(
     };
 
     let discovery_result = match resolve_js_result(ctx, discovery_result_value) {
-        Ok(obj) => obj,
-        Err(msg) => {
+        Ok(value) => value,
+        Err(message) => {
             return ProbeResult {
                 outputs: vec![error_output(
                     plugin,
-                    format!("discoverAccounts failed: {}", msg),
+                    format!("discoverAccounts failed: {message}"),
                 )],
                 subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
             };
         }
     };
 
-    // Validate discovery result is an array.
-    let accounts_array: Array = match discovery_result.into_array() {
-        Some(arr) => arr,
+    let accounts_array = match discovery_result.into_array() {
+        Some(array) => array,
         None => {
             return ProbeResult {
                 outputs: vec![error_output(
@@ -673,93 +512,27 @@ fn run_discovery_mode<'js>(
         }
     };
 
-    // Parse and validate account descriptors (DiscoveryDescriptor with private errorPolicy).
-    let descriptors = match parse_discovery_accounts(&accounts_array) {
-        Ok(accs) => accs,
-        Err(msg) => {
+    let descriptors = match validate_discovery_accounts(plugin_id, &accounts_array) {
+        Ok(descriptors) => descriptors,
+        Err(message) => {
             return ProbeResult {
-                outputs: vec![error_output(plugin, msg)],
+                outputs: vec![error_output(plugin, message)],
                 subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
             };
         }
     };
+    let enabled_account_count = descriptors
+        .iter()
+        .filter(|entry| discovery_account_enabled(&entry.descriptor, auth_sources))
+        .count();
 
-    // Empty valid list: produce zero outputs.
-    if descriptors.is_empty() {
-        return ProbeResult {
-            outputs: Vec::new(),
-            subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-        };
-    }
-
-    // Precompute probe-id multiplicity to preserve compatibility when ids are unique,
-    // and to deterministically canonicalize collisions.
-    let mut probe_id_counts: std::collections::HashMap<&str, usize> =
-        std::collections::HashMap::new();
-    for descriptor in &descriptors {
-        *probe_id_counts
-            .entry(descriptor.probe_id.as_str())
-            .or_insert(0) += 1;
-    }
-
-    // Ensure selected output IDs are unique before probing.
-    let mut seen_output_ids = std::collections::HashSet::new();
-    for descriptor in &descriptors {
-        let duplicate_probe_id_exists = probe_id_counts
-            .get(descriptor.probe_id.as_str())
-            .copied()
-            .unwrap_or(0)
-            > 1;
-        let output_id = if should_use_canonical_id(duplicate_probe_id_exists) {
-            canonical_discovery_account_id(plugin_id, descriptor)
-        } else {
-            descriptor.probe_id.clone()
-        };
-        if !seen_output_ids.insert(output_id.clone()) {
-            return ProbeResult {
-                outputs: vec![error_output(
-                    plugin,
-                    format!(
-                        "discoverAccounts produced duplicate output account id '{}'",
-                        output_id
-                    ),
-                )],
-                subscriptions: std::mem::take(&mut *subs.lock().unwrap()),
-            };
-        }
-    }
-
-    // Filter only after validating and canonicalizing the full discovery result.
-    // This preserves account IDs even when another colliding origin is disabled.
-    let is_enabled = |descriptor: &DiscoveryDescriptor| {
-        auth_sources
-            .iter()
-            .any(|source| source.as_str() == descriptor.origin)
-    };
-    let enabled_account_count = descriptors.iter().filter(|d| is_enabled(d)).count();
-
-    // Probe enabled discovered accounts sequentially, preserving discovery order.
-    let mut outputs: Vec<(usize, PluginOutput)> = Vec::with_capacity(descriptors.len());
-    for (desc_idx, descriptor) in descriptors.iter().enumerate() {
-        if !is_enabled(descriptor) {
+    let mut outputs: Vec<(usize, PluginOutput)> = Vec::with_capacity(enabled_account_count);
+    for (desc_idx, entry) in descriptors.iter().enumerate() {
+        let descriptor = &entry.descriptor;
+        if !discovery_account_enabled(descriptor, auth_sources) {
             continue;
         }
-        let duplicate_probe_id_exists = probe_id_counts
-            .get(descriptor.probe_id.as_str())
-            .copied()
-            .unwrap_or(0)
-            > 1;
-        let output_id = if should_use_canonical_id(duplicate_probe_id_exists) {
-            canonical_discovery_account_id(plugin_id, descriptor)
-        } else {
-            descriptor.probe_id.clone()
-        };
-        let output_account = AccountRef {
-            id: output_id,
-            origin: descriptor.origin.clone(),
-            is_active: descriptor.is_active,
-            name: descriptor.name.clone(),
-        };
+
         let probe_account = AccountRef {
             id: descriptor.probe_id.clone(),
             origin: descriptor.origin.clone(),
@@ -767,14 +540,14 @@ fn run_discovery_mode<'js>(
             name: None,
         };
         let account_ctx = match create_account_context(ctx, &probe_account, base_ctx) {
-            Ok(c) => c,
+            Ok(account_ctx) => account_ctx,
             Err(_) => {
                 outputs.push((
                     desc_idx,
                     error_output_with_account(
                         plugin,
                         "failed to create account context".to_string(),
-                        &output_account,
+                        &entry.output_account,
                     ),
                 ));
                 continue;
@@ -782,63 +555,52 @@ fn run_discovery_mode<'js>(
         };
 
         let result_value: Value = match probe_fn.call((account_ctx,)) {
-            Ok(r) => r,
+            Ok(value) => value,
             Err(_) => {
                 outputs.push((
                     desc_idx,
-                    error_output_with_account(plugin, extract_error_string(ctx), &output_account),
+                    error_output_with_account(
+                        plugin,
+                        extract_error_string(ctx),
+                        &entry.output_account,
+                    ),
                 ));
                 continue;
             }
         };
 
         let result = match resolve_js_result(ctx, result_value) {
-            Ok(obj) => obj,
-            Err(msg) => {
+            Ok(result) => result,
+            Err(message) => {
                 outputs.push((
                     desc_idx,
-                    error_output_with_account(plugin, msg, &output_account),
+                    error_output_with_account(plugin, message, &entry.output_account),
                 ));
                 continue;
             }
         };
 
-        // In discovery mode, identity is host-authoritative.
         let output = build_plugin_output(
             &result,
             plugin_id,
             display_name,
             icon_url,
-            Some(&output_account),
-        );
+            Some(&entry.output_account),
+        )
+        .unwrap_or_else(|error| {
+            error_output_with_account(plugin, error.into_message(ctx), &entry.output_account)
+        });
         outputs.push((desc_idx, output));
     }
 
-    // Apply soft-fail: errorPolicy=hide-if-other-account hides that descriptor's
-    // error whenever ANY OTHER enabled descriptor exists, whether that other account
-    // succeeds or errors. It applies only to the descriptor carrying the policy.
-    // Opencode errors stay visible regardless.
-    let has_any_other_descriptor = enabled_account_count > 1;
-
-    let final_outputs: Vec<PluginOutput> = outputs
+    let final_outputs = outputs
         .into_iter()
-        .filter(|(desc_idx, o)| {
-            // If this is an error output and descriptor has hide-if-other-account policy
-            let is_error = o
-                .lines
-                .iter()
-                .any(|l| matches!(l, MetricLine::Badge { label, .. } if label == "Error"));
-            if is_error
-                && desc_idx < &descriptors.len()
-                && descriptors[*desc_idx].error_policy == ErrorPolicy::HideIfOtherAccount
-                && has_any_other_descriptor
-                && o.account.origin != "opencode"
-            {
-                return false; // hide this error
-            }
-            true
+        .filter(|(desc_idx, output)| {
+            !descriptors.get(*desc_idx).is_some_and(|entry| {
+                should_suppress_discovery_error(&entry.descriptor, output, enabled_account_count)
+            })
         })
-        .map(|(_, o)| o)
+        .map(|(_, output)| output)
         .collect();
 
     ProbeResult {
@@ -853,7 +615,7 @@ fn run_discovery_mode<'js>(
 /// Uses `Object::new` + `set_prototype` for the prototype chain and
 /// `Property` for immutable descriptors — no string interpolation of
 /// untrusted account data and no dependency on `Object.freeze`.
-fn create_account_context<'js>(
+pub(super) fn create_account_context<'js>(
     ctx: &Ctx<'js>,
     account: &AccountRef,
     base_ctx: &Value<'js>,
@@ -888,29 +650,137 @@ fn create_account_context<'js>(
 
 /// Private discovery descriptor with error policy (not serialized).
 #[derive(Debug, Clone)]
-struct DiscoveryDescriptor {
-    probe_id: String,
-    origin: String,
-    is_active: bool,
-    name: Option<String>,
-    origin_namespace: String,
-    stable_subject_key: Option<String>,
-    source_ref: Option<String>,
-    error_policy: ErrorPolicy,
+pub(super) struct DiscoveryDescriptor {
+    pub(super) probe_id: String,
+    pub(super) origin: String,
+    pub(super) is_active: bool,
+    pub(super) name: Option<String>,
+    pub(super) origin_namespace: String,
+    pub(super) stable_subject_key: Option<String>,
+    pub(super) source_ref: Option<String>,
+    pub(super) preparation_ref: Option<String>,
+    pub(super) error_policy: ErrorPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-enum ErrorPolicy {
+pub(super) enum ErrorPolicy {
     None,
     HideIfOtherAccount,
+}
+
+/// Stable private identity used to retain one initialized runtime per account.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AccountRoutingKey {
+    pub provider_id: String,
+    pub origin: String,
+    pub origin_namespace: String,
+    pub probe_id: String,
+    pub stable_subject_key: Option<String>,
+    pub source_ref: Option<String>,
+}
+
+impl AccountRoutingKey {
+    pub(super) fn from_descriptor(provider_id: &str, descriptor: &DiscoveryDescriptor) -> Self {
+        Self {
+            provider_id: provider_id.to_string(),
+            origin: descriptor.origin.clone(),
+            origin_namespace: descriptor.origin_namespace.clone(),
+            probe_id: descriptor.probe_id.clone(),
+            stable_subject_key: descriptor.stable_subject_key.clone(),
+            source_ref: descriptor.source_ref.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ValidatedDescriptor {
+    pub descriptor: DiscoveryDescriptor,
+    pub routing_key: AccountRoutingKey,
+    pub output_account: AccountRef,
+}
+
+/// Validate the full discovery list and derive host-authoritative output identities.
+pub(super) fn validate_discovery_accounts(
+    provider_id: &str,
+    array: &Array<'_>,
+) -> Result<Vec<ValidatedDescriptor>, String> {
+    let descriptors = parse_discovery_accounts(array)?;
+    let mut probe_id_counts = std::collections::HashMap::<String, usize>::new();
+    for descriptor in &descriptors {
+        *probe_id_counts
+            .entry(descriptor.probe_id.clone())
+            .or_insert(0) += 1;
+    }
+
+    let mut seen_output_ids = std::collections::HashSet::new();
+    descriptors
+        .into_iter()
+        .map(|descriptor| {
+            let duplicate_probe_id_exists = probe_id_counts
+                .get(&descriptor.probe_id)
+                .copied()
+                .unwrap_or(0)
+                > 1;
+            let output_id = if should_use_canonical_id(duplicate_probe_id_exists) {
+                canonical_discovery_account_id(provider_id, &descriptor)
+            } else {
+                descriptor.probe_id.clone()
+            };
+            if !seen_output_ids.insert(output_id.clone()) {
+                return Err(format!(
+                    "discoverAccounts produced duplicate output account id '{}'",
+                    output_id
+                ));
+            }
+            let output_account = AccountRef {
+                id: output_id,
+                origin: descriptor.origin.clone(),
+                is_active: descriptor.is_active,
+                name: descriptor.name.clone(),
+            };
+            let routing_key = AccountRoutingKey::from_descriptor(provider_id, &descriptor);
+            Ok(ValidatedDescriptor {
+                descriptor,
+                routing_key,
+                output_account,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn discovery_account_enabled(
+    descriptor: &DiscoveryDescriptor,
+    auth_sources: &[AuthSource],
+) -> bool {
+    auth_sources
+        .iter()
+        .any(|source| source.as_str() == descriptor.origin)
+}
+
+pub(super) fn should_suppress_discovery_error(
+    descriptor: &DiscoveryDescriptor,
+    output: &PluginOutput,
+    enabled_account_count: usize,
+) -> bool {
+    let is_error = output
+        .lines
+        .iter()
+        .any(|line| matches!(line, MetricLine::Badge { label, .. } if label == "Error"));
+    is_error
+        && descriptor.error_policy == ErrorPolicy::HideIfOtherAccount
+        && enabled_account_count > 1
+        && output.account.origin != "opencode"
 }
 
 /// Parse and validate a discovery result array.
 /// Returns up to 32 account descriptors with non-empty ids.
 /// Each descriptor carries id, origin, and private errorPolicy.
 /// No displayName handling.
-fn parse_discovery_accounts(array: &Array) -> Result<Vec<DiscoveryDescriptor>, String> {
-    let len = array.len();
+pub(super) fn parse_discovery_accounts(
+    array: &Array<'_>,
+) -> Result<Vec<DiscoveryDescriptor>, String> {
+    let len = output_array_len(array)
+        .map_err(|_| "discoverAccounts: failed to read array length".to_string())?;
     if len > 32 {
         return Err(format!(
             "discoverAccounts returned {} accounts (max 32)",
@@ -1106,6 +976,36 @@ fn parse_discovery_accounts(array: &Array) -> Result<Vec<DiscoveryDescriptor>, S
             }
         };
 
+        let preparation_ref = match obj.get::<_, rquickjs::Value>("preparationRef") {
+            Ok(value) if value.is_null() || value.is_undefined() => None,
+            Ok(value) => {
+                let value = value
+                    .as_string()
+                    .ok_or_else(|| {
+                        format!(
+                            "discoverAccounts: element at index {idx} has non-string preparationRef"
+                        )
+                    })?
+                    .to_string()
+                    .map_err(|_| {
+                        format!(
+                            "discoverAccounts: element at index {idx} has invalid preparationRef"
+                        )
+                    })?;
+                if value.trim().is_empty() {
+                    return Err(format!(
+                        "discoverAccounts: element at index {idx} has empty preparationRef"
+                    ));
+                }
+                Some(value)
+            }
+            Err(_) => {
+                return Err(format!(
+                    "discoverAccounts: element at index {idx} has invalid preparationRef (accessor threw)"
+                ));
+            }
+        };
+
         // errorPolicy: private, not serialized
         // absent/null/undefined => None; "hide-if-other-account" => HideIfOtherAccount;
         // any other string, non-string, or accessor error => discovery validation error
@@ -1147,6 +1047,7 @@ fn parse_discovery_accounts(array: &Array) -> Result<Vec<DiscoveryDescriptor>, S
             origin_namespace,
             stable_subject_key,
             source_ref,
+            preparation_ref,
             error_policy,
         });
     }
@@ -1208,43 +1109,38 @@ fn resolve_js_result<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Object<'j
 /// The account is host-authoritative: never read from `result.account`.
 /// In single-account mode (`discovery_account` is None), the default account is used.
 /// In discovery mode (`discovery_account` is Some), the discovered identity is used.
-fn build_plugin_output(
+pub(super) fn build_plugin_output(
     result: &Object,
     plugin_id: &str,
     display_name: &str,
     icon_url: &str,
     discovery_account: Option<&AccountRef>,
-) -> PluginOutput {
-    let plan: Option<String> = result
-        .get::<_, String>("plan")
-        .ok()
-        .filter(|s| !s.is_empty());
+) -> Result<PluginOutput, OutputDecodeError> {
+    let plan = output_property::<String>(result, "plan")?.filter(|s| !s.is_empty());
 
-    let lines = match parse_lines(result) {
-        Ok(lines) if !lines.is_empty() => lines,
-        Ok(_) => vec![error_line("no lines returned".to_string())],
-        Err(msg) => vec![error_line(msg)],
+    let lines = parse_lines(result)?;
+    let lines = if lines.is_empty() {
+        vec![error_line("no lines returned".to_string())]
+    } else {
+        lines
     };
 
     let account = discovery_account
         .cloned()
         .unwrap_or_else(AccountRef::default_account);
 
-    PluginOutput {
+    Ok(PluginOutput {
         provider_id: plugin_id.to_string(),
         display_name: display_name.to_string(),
         plan,
-        warning: result
-            .get::<_, String>("warning")
-            .ok()
-            .filter(|s| !s.trim().is_empty()),
+        warning: output_property::<String>(result, "warning")?.filter(|s| !s.trim().is_empty()),
         lines,
         icon_url: icon_url.to_string(),
         account,
-    }
+    })
 }
 
-fn error_output_with_account(
+pub(super) fn error_output_with_account(
     plugin: &LoadedPlugin,
     message: String,
     account: &AccountRef,
@@ -1291,6 +1187,18 @@ fn load_plugin_override(
     Ok(Some(LoadedOverrideScript {
         script: override_script,
     }))
+}
+
+pub(super) fn load_plugin_override_source(
+    plugin: &LoadedPlugin,
+    plugin_overrides_dir: Option<&Path>,
+    inline_override: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(script) = inline_override {
+        return Ok((!script.trim().is_empty()).then(|| script.to_string()));
+    }
+    load_plugin_override(plugin, plugin_overrides_dir)
+        .map(|script| script.map(|loaded| loaded.script))
 }
 
 fn resolve_plugin_override_path(overrides_dir: &Path, plugin_id: &str) -> Option<PathBuf> {
@@ -1405,24 +1313,64 @@ fn inject_override_api(ctx: &Ctx<'_>, plugin_id: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_model_breakdown(line: &Object) -> Option<Vec<ModelSpendBreakdown>> {
-    let arr: Array = line.get("modelBreakdown").ok()?;
+// Type mismatches keep their existing field-validation behavior. JavaScript
+// exceptions must stop decoding before another getter can overwrite or catch them.
+fn output_property<'js, T: rquickjs::FromJs<'js>>(
+    object: &Object<'js>,
+    key: impl rquickjs::IntoAtom<'js>,
+) -> rquickjs::Result<Option<T>> {
+    match object.get(key) {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::Exception) => Err(Error::Exception),
+        Err(_) => Ok(None),
+    }
+}
+
+fn output_array_len(array: &Array) -> rquickjs::Result<usize> {
+    Ok(output_property(array.as_object(), "length")?.unwrap_or(0))
+}
+
+pub(super) enum OutputDecodeError {
+    Invalid(String),
+    JavaScript(Error),
+}
+
+impl OutputDecodeError {
+    pub(super) fn into_message(self, ctx: &Ctx<'_>) -> String {
+        match self {
+            Self::Invalid(message) => message,
+            Self::JavaScript(Error::Exception) => {
+                format!("result decoding failed: {}", extract_error_string(ctx))
+            }
+            Self::JavaScript(error) => format!("result decoding failed: {error}"),
+        }
+    }
+}
+
+impl From<Error> for OutputDecodeError {
+    fn from(error: Error) -> Self {
+        Self::JavaScript(error)
+    }
+}
+
+fn parse_model_breakdown(line: &Object) -> rquickjs::Result<Option<Vec<ModelSpendBreakdown>>> {
+    let Some(arr): Option<Array> = output_property(line, "modelBreakdown")? else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
-    for idx in 0..arr.len() {
-        let row: Object = arr.get(idx).ok()?;
-        let model = row.get::<_, String>("model").unwrap_or_default();
-        let tokens = row
-            .get::<_, f64>("tokens")
-            .ok()
+    for idx in 0..output_array_len(&arr)? {
+        let Some(row): Option<Object> = output_property(arr.as_object(), idx as u32)? else {
+            return Ok(None);
+        };
+        let model = output_property::<String>(&row, "model")?.unwrap_or_default();
+        let tokens = output_property::<f64>(&row, "tokens")?
             .filter(|v| v.is_finite())
             .map(|v| v.max(0.0) as u64)
             .unwrap_or(0);
-        let percent = row
-            .get::<_, f64>("percent")
-            .ok()
+        let percent = output_property::<f64>(&row, "percent")?
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
-        let cost_usd = row.get::<_, f64>("costUsd").ok().filter(|v| v.is_finite());
+        let cost_usd = output_property::<f64>(&row, "costUsd")?.filter(|v| v.is_finite());
         if model.trim().is_empty() {
             continue;
         }
@@ -1433,14 +1381,16 @@ fn parse_model_breakdown(line: &Object) -> Option<Vec<ModelSpendBreakdown>> {
             percent,
         });
     }
-    if out.is_empty() { None } else { Some(out) }
+    Ok(if out.is_empty() { None } else { Some(out) })
 }
 
-fn parse_reset_credit_expiries(line: &Object) -> Option<Vec<String>> {
-    let arr: Array = line.get("resetCreditExpiries").ok()?;
+fn parse_reset_credit_expiries(line: &Object) -> rquickjs::Result<Option<Vec<String>>> {
+    let Some(arr): Option<Array> = output_property(line, "resetCreditExpiries")? else {
+        return Ok(None);
+    };
     let mut out = Vec::new();
-    for idx in 0..arr.len() {
-        let Ok(text) = arr.get::<String>(idx) else {
+    for idx in 0..output_array_len(&arr)? {
+        let Some(text) = output_property::<String>(arr.as_object(), idx as u32)? else {
             log::warn!(
                 "invalid resetCreditExpiries entry at index {} (non-string), omitting",
                 idx
@@ -1459,7 +1409,7 @@ fn parse_reset_credit_expiries(line: &Object) -> Option<Vec<String>> {
             );
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    Ok(if out.is_empty() { None } else { Some(out) })
 }
 
 // Native parsing is not interruptible by QuickJS; bound the input scan as well
@@ -1471,16 +1421,16 @@ fn parse_bar_chart_line(
     idx: usize,
     label: String,
     color: Option<String>,
-) -> (Option<MetricLine>, Vec<String>) {
+) -> rquickjs::Result<(Option<MetricLine>, Vec<String>)> {
     let mut errors = Vec::new();
-    let points_array: Array = match line.get("points") {
-        Ok(points) => points,
-        Err(_) => {
+    let points_array: Array = match output_property(line, "points")? {
+        Some(points) => points,
+        None => {
             errors.push(format!("barChart line at index {} missing points", idx));
-            return (None, errors);
+            return Ok((None, errors));
         }
     };
-    let total_points = points_array.len();
+    let total_points = output_array_len(&points_array)?;
     if total_points > MAX_BAR_CHART_POINTS {
         log::warn!(
             "barChart line at index {} has {} points; capping at {}",
@@ -1491,9 +1441,9 @@ fn parse_bar_chart_line(
     }
     let mut points = Vec::new();
     for point_idx in 0..total_points.min(MAX_BAR_CHART_POINTS) {
-        let point: Object = match points_array.get(point_idx) {
-            Ok(point) => point,
-            Err(_) => {
+        let point: Object = match output_property(points_array.as_object(), point_idx as u32)? {
+            Some(point) => point,
+            None => {
                 errors.push(format!(
                     "barChart line at index {} has invalid point at index {}",
                     idx, point_idx
@@ -1501,7 +1451,7 @@ fn parse_bar_chart_line(
                 continue;
             }
         };
-        let point_label = point.get::<_, String>("label").unwrap_or_default();
+        let point_label = output_property::<String>(&point, "label")?.unwrap_or_default();
         let point_label = point_label.trim().to_string();
         if point_label.is_empty() {
             errors.push(format!(
@@ -1510,9 +1460,9 @@ fn parse_bar_chart_line(
             ));
             continue;
         }
-        let value: Value = match point.get("value") {
-            Ok(value) => value,
-            Err(_) => {
+        let value: Value = match output_property(&point, "value")? {
+            Some(value) => value,
+            None => {
                 errors.push(format!(
                     "barChart line at index {} point {} missing value",
                     idx, point_idx
@@ -1530,9 +1480,7 @@ fn parse_bar_chart_line(
                 continue;
             }
         };
-        let value_label = point
-            .get::<_, String>("valueLabel")
-            .ok()
+        let value_label = output_property::<String>(&point, "valueLabel")?
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         points.push(BarChartPoint {
@@ -1546,14 +1494,12 @@ fn parse_bar_chart_line(
             "barChart line at index {} has no valid points",
             idx
         ));
-        return (None, errors);
+        return Ok((None, errors));
     }
-    let note = line
-        .get::<_, String>("note")
-        .ok()
+    let note = output_property::<String>(line, "note")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    (
+    Ok((
         Some(MetricLine::BarChart {
             label,
             points,
@@ -1561,44 +1507,42 @@ fn parse_bar_chart_line(
             color,
         }),
         errors,
-    )
+    ))
 }
 
-fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
-    let lines: Array = result
-        .get("lines")
-        .map_err(|_| "missing lines".to_string())?;
+fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, OutputDecodeError> {
+    let lines: Array = output_property(result, "lines")?
+        .ok_or_else(|| OutputDecodeError::Invalid("missing lines".to_string()))?;
 
     let mut out = Vec::new();
-    let len = lines.len();
+    let len = output_array_len(&lines)?;
     for idx in 0..len {
-        let line: Object = lines
-            .get(idx)
-            .map_err(|_| format!("invalid line at index {}", idx))?;
+        let line: Object = output_property(lines.as_object(), idx as u32)?
+            .ok_or_else(|| OutputDecodeError::Invalid(format!("invalid line at index {}", idx)))?;
 
-        let line_type: String = line.get("type").unwrap_or_default();
-        let label = line.get::<_, String>("label").unwrap_or_default();
-        let color = line.get::<_, String>("color").ok();
-        let subtitle = line.get::<_, String>("subtitle").ok();
+        let line_type: String = output_property(&line, "type")?.unwrap_or_default();
+        let label = output_property::<String>(&line, "label")?.unwrap_or_default();
+        let color = output_property::<String>(&line, "color")?;
+        let subtitle = output_property::<String>(&line, "subtitle")?;
 
         match line_type.as_str() {
             "text" => {
-                let value = line.get::<_, String>("value").unwrap_or_default();
+                let value = output_property::<String>(&line, "value")?.unwrap_or_default();
                 out.push(MetricLine::Text {
                     label,
                     value,
                     color,
                     subtitle,
-                    model_breakdown: parse_model_breakdown(&line),
-                    status_dot: line.get::<_, String>("statusDot").ok(),
-                    expiry_tooltip: line.get::<_, String>("expiryTooltip").ok(),
-                    reset_credit_expiries: parse_reset_credit_expiries(&line),
+                    model_breakdown: parse_model_breakdown(&line)?,
+                    status_dot: output_property::<String>(&line, "statusDot")?,
+                    expiry_tooltip: output_property::<String>(&line, "expiryTooltip")?,
+                    reset_credit_expiries: parse_reset_credit_expiries(&line)?,
                 });
             }
             "progress" => {
-                let used_value: Value = match line.get("used") {
-                    Ok(v) => v,
-                    Err(_) => {
+                let used_value: Value = match output_property(&line, "used")? {
+                    Some(v) => v,
+                    None => {
                         out.push(error_line(format!(
                             "progress line at index {} missing used",
                             idx
@@ -1617,9 +1561,9 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                     }
                 };
 
-                let limit_value: Value = match line.get("limit") {
-                    Ok(v) => v,
-                    Err(_) => {
+                let limit_value: Value = match output_property(&line, "limit")? {
+                    Some(v) => v,
+                    None => {
                         out.push(error_line(format!(
                             "progress line at index {} missing limit",
                             idx
@@ -1653,9 +1597,9 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                     continue;
                 }
 
-                let format_obj: Object = match line.get("format") {
-                    Ok(obj) => obj,
-                    Err(_) => {
+                let format_obj: Object = match output_property(&line, "format")? {
+                    Some(obj) => obj,
+                    None => {
                         out.push(error_line(format!(
                             "progress line at index {} missing format",
                             idx
@@ -1663,9 +1607,9 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                         continue;
                     }
                 };
-                let kind_value: Value = match format_obj.get("kind") {
-                    Ok(v) => v,
-                    Err(_) => {
+                let kind_value: Value = match output_property(&format_obj, "kind")? {
+                    Some(v) => v,
+                    None => {
                         out.push(error_line(format!(
                             "progress line at index {} missing format.kind",
                             idx
@@ -1696,7 +1640,7 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                     }
                     "dollars" => ProgressFormat::Dollars,
                     "currency" => {
-                        let currency = format_obj.get::<_, String>("currency").ok();
+                        let currency = output_property::<String>(&format_obj, "currency")?;
                         let Some(currency) = currency.filter(|code| {
                             code.len() == 3 && code.bytes().all(|byte| byte.is_ascii_uppercase())
                         }) else {
@@ -1709,9 +1653,9 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                         ProgressFormat::Currency { currency }
                     }
                     "count" => {
-                        let suffix_value: Value = match format_obj.get("suffix") {
-                            Ok(v) => v,
-                            Err(_) => {
+                        let suffix_value: Value = match output_property(&format_obj, "suffix")? {
+                            Some(v) => v,
+                            None => {
                                 out.push(error_line(format!(
                                     "progress line at index {}: count format missing suffix",
                                     idx
@@ -1748,8 +1692,8 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                     }
                 };
 
-                let resets_at = match line.get::<_, Value>("resetsAt") {
-                    Ok(v) => {
+                let resets_at = match output_property::<Value>(&line, "resetsAt")? {
+                    Some(v) => {
                         if v.is_null() || v.is_undefined() {
                             None
                         } else if let Some(s) = v.as_string() {
@@ -1803,36 +1747,36 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                             None
                         }
                     }
-                    Err(_) => None,
+                    None => None,
                 };
 
                 // Parse optional periodDurationMs
-                let period_duration_ms: Option<u64> = match line.get::<_, Value>("periodDurationMs")
-                {
-                    Ok(val) => {
-                        if val.is_null() || val.is_undefined() {
-                            None
-                        } else if let Some(n) = val.as_number() {
-                            let ms = n as u64;
-                            if ms > 0 {
-                                Some(ms)
+                let period_duration_ms: Option<u64> =
+                    match output_property::<Value>(&line, "periodDurationMs")? {
+                        Some(val) => {
+                            if val.is_null() || val.is_undefined() {
+                                None
+                            } else if let Some(n) = val.as_number() {
+                                let ms = n as u64;
+                                if ms > 0 {
+                                    Some(ms)
+                                } else {
+                                    log::warn!(
+                                        "periodDurationMs at index {} must be positive, omitting",
+                                        idx
+                                    );
+                                    None
+                                }
                             } else {
                                 log::warn!(
-                                    "periodDurationMs at index {} must be positive, omitting",
+                                    "invalid periodDurationMs at index {} (non-number), omitting",
                                     idx
                                 );
                                 None
                             }
-                        } else {
-                            log::warn!(
-                                "invalid periodDurationMs at index {} (non-number), omitting",
-                                idx
-                            );
-                            None
                         }
-                    }
-                    Err(_) => None,
-                };
+                        None => None,
+                    };
 
                 out.push(MetricLine::Progress {
                     label,
@@ -1842,11 +1786,11 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                     resets_at,
                     period_duration_ms,
                     color,
-                    session_start_signal: line.get::<_, String>("sessionStartSignal").ok(),
+                    session_start_signal: output_property::<String>(&line, "sessionStartSignal")?,
                 });
             }
             "badge" => {
-                let text = line.get::<_, String>("text").unwrap_or_default();
+                let text = output_property::<String>(&line, "text")?.unwrap_or_default();
                 out.push(MetricLine::Badge {
                     label,
                     text,
@@ -1855,7 +1799,7 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                 });
             }
             "barChart" => {
-                let (chart, errors) = parse_bar_chart_line(&line, idx, label, color);
+                let (chart, errors) = parse_bar_chart_line(&line, idx, label, color)?;
                 out.extend(errors.into_iter().map(error_line));
                 if let Some(chart) = chart {
                     out.push(chart);
@@ -1873,7 +1817,7 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
     Ok(out)
 }
 
-fn error_output(plugin: &LoadedPlugin, message: String) -> PluginOutput {
+pub(super) fn error_output(plugin: &LoadedPlugin, message: String) -> PluginOutput {
     PluginOutput {
         provider_id: plugin.manifest.id.clone(),
         display_name: plugin.manifest.name.clone(),
@@ -1885,7 +1829,7 @@ fn error_output(plugin: &LoadedPlugin, message: String) -> PluginOutput {
     }
 }
 
-fn extract_error_string(ctx: &Ctx<'_>) -> String {
+pub(super) fn extract_error_string(ctx: &Ctx<'_>) -> String {
     let exc = ctx.catch();
     if exc.is_null() || exc.is_undefined() {
         return "The plugin failed, try again or contact plugin author.".to_string();
@@ -1915,7 +1859,7 @@ fn extract_error_string(ctx: &Ctx<'_>) -> String {
     "The plugin failed, try again or contact plugin author.".to_string()
 }
 
-fn error_line(message: String) -> MetricLine {
+pub(super) fn error_line(message: String) -> MetricLine {
     MetricLine::Badge {
         label: "Error".to_string(),
         text: message,
@@ -1928,6 +1872,7 @@ fn error_line(message: String) -> MetricLine {
 mod tests {
     use super::*;
     use crate::plugin_engine::manifest::{LoadedPlugin, PluginManifest};
+    use rquickjs::{Context, Runtime};
     use serde_json::Value as JsonValue;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -3325,8 +3270,8 @@ mod tests {
         assert_eq!(result.outputs[0].account, AccountRef::default_account());
         let err = error_text(&result.outputs[0]);
         assert!(
-            err.contains("returned non-object"),
-            "expected non-object error, got: {}",
+            err.contains("must return an array"),
+            "expected discovery-array error, got: {}",
             err
         );
     }
@@ -4269,6 +4214,54 @@ mod tests {
             result.outputs[1].lines[0].to_string().contains("good"),
             "good account should also succeed"
         );
+    }
+
+    #[test]
+    fn optional_output_type_mismatches_keep_existing_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin = test_plugin(
+            r#"
+            globalThis.__openusage_plugin = {probe:function(){return {
+                plan:42, warning:false, lines:[
+                    {type:'text',label:'Details',value:'ok',modelBreakdown:[{
+                        model:'fixture',tokens:'bad',percent:null,costUsd:'bad'
+                    }],resetCreditExpiries:[false,'2030-01-01T00:00:00Z']},
+                    {type:'progress',label:'Usage',used:1,limit:100,format:{kind:'percent'},
+                        resetsAt:false,periodDurationMs:'bad'},
+                    {type:'barChart',label:'Chart',points:[{label:'Day',value:3,valueLabel:42}],note:21}
+                ]
+            };}};
+        "#,
+        );
+        let result = run_probe_in_sandbox(&plugin, root.path(), "test", None, root.path());
+        let output = &result.outputs[0];
+        assert_eq!(output.plan, None);
+        assert_eq!(output.warning, None);
+        let [
+            MetricLine::Text {
+                model_breakdown: Some(models),
+                reset_credit_expiries: Some(expiries),
+                ..
+            },
+            MetricLine::Progress {
+                resets_at,
+                period_duration_ms,
+                ..
+            },
+            MetricLine::BarChart { points, note, .. },
+        ] = output.lines.as_slice()
+        else {
+            panic!("unexpected normalized lines: {:?}", output.lines);
+        };
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].tokens, 0);
+        assert_eq!(models[0].percent, 0.0);
+        assert_eq!(models[0].cost_usd, None);
+        assert_eq!(expiries, &["2030-01-01T00:00:00Z"]);
+        assert_eq!(*resets_at, None);
+        assert_eq!(*period_duration_ms, None);
+        assert_eq!(points[0].value_label, None);
+        assert_eq!(*note, None);
     }
 
     #[test]
