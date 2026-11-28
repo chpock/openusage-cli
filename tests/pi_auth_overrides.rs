@@ -7,6 +7,8 @@ use credential_fixture::{AUTH, PI_AUTH, auth, native, pi_auth, probe, write};
 use serde_json::{Value, json};
 use std::fs;
 
+const PI_ACCOUNTS: &str = ".pi/agent/accounts.json";
+
 const PROVIDERS: [(&str, &str); 4] = [
     ("claude", "anthropic"),
     ("codex", "openai-codex"),
@@ -110,6 +112,473 @@ fn pi_discovery_is_separate_from_native_and_opencode_on_all_four_providers() {
                 ["Today", "Last 30 Days"].contains(&line["label"].as_str().unwrap_or_default())
             }));
         }
+    }
+}
+
+#[test]
+fn pi_account_lists_route_active_and_inactive_credentials_independently() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_account_lists_route_active_and_inactive_credentials_independently")
+    else {
+        return;
+    };
+    native(&paths);
+    write(&paths, AUTH, &auth().to_string());
+    write(&paths, PI_AUTH, &pi_auth().to_string());
+    let mut inactive_codex = pi_auth()["openai-codex"].clone();
+    inactive_codex["access"] = json!("pi-codex-inactive");
+    inactive_codex["accountId"] = json!("inactive-chatgpt-id");
+    let accounts = json!({
+        "openai-codex": [
+            {"accountId":"work", "isActive":true, "data":{"access":"must-not-be-used"}},
+            {"accountId":"personal", "isActive":false, "data":inactive_codex}
+        ],
+        "github-copilot": [
+            {"accountId":"work", "isActive":true, "data":{"refresh":"must-not-be-used"}},
+            {"accountId":"personal", "isActive":false, "data":{
+                "type":"oauth","access":"inference-only","refresh":"pi-copilot-inactive","expires":0
+            }}
+        ]
+    });
+    write(&paths, PI_ACCOUNTS, &accounts.to_string());
+    for (provider, label, active, inactive) in [
+        (
+            "codex",
+            "Session",
+            "Bearer pi-codex",
+            "Bearer pi-codex-inactive",
+        ),
+        (
+            "copilot",
+            "Credits",
+            "token pi-copilot",
+            "token pi-copilot-inactive",
+        ),
+    ] {
+        let (outputs, observed) =
+            credential_fixture::probe_with_sources(&paths, provider, json!({}), &[AuthSource::Pi]);
+        assert_eq!(outputs.len(), 2, "{provider}: {outputs:?}");
+        assert_ne!(outputs[0]["account"]["id"], outputs[1]["account"]["id"]);
+        for (output, name, is_active) in [
+            (&outputs[0], "work", true),
+            (&outputs[1], "personal", false),
+        ] {
+            assert_eq!(output["account"]["origin"], "pi");
+            assert_eq!(output["account"]["name"], name);
+            assert_eq!(output["account"]["isActive"], is_active);
+            assert_eq!(line(output, label)["used"], 63.0);
+        }
+        let requests = observed["requests"].as_array().unwrap();
+        let authorization = requests
+            .iter()
+            .map(|request| request["headers"]["Authorization"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        if provider == "codex" {
+            assert_eq!(authorization, [active, active, inactive, inactive]);
+            assert_eq!(requests[0]["headers"]["ChatGPT-Account-Id"], "pi-account");
+            assert_eq!(
+                requests[2]["headers"]["ChatGPT-Account-Id"],
+                "inactive-chatgpt-id"
+            );
+        } else {
+            assert_eq!(authorization, [active, inactive]);
+        }
+        assert_eq!(observed["writes"], json!([]));
+    }
+}
+
+#[test]
+fn pi_codex_list_refresh_updates_only_the_selected_file_and_entry() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_codex_list_refresh_updates_only_the_selected_file_and_entry")
+    else {
+        return;
+    };
+    let key = "openai-codex";
+    for active in [true, false] {
+        let mut auth = pi_auth();
+        let mut inactive = auth[key].clone();
+        inactive["access"] = json!("pi-inactive");
+        inactive["refresh"] = json!("pi-inactive-refresh");
+        inactive["accountId"] = json!("pi-inactive-chatgpt-id");
+        inactive["extra"] = json!({"preserved":true});
+        if active {
+            auth[key]["expires"] = json!(0);
+        } else {
+            inactive["expires"] = json!(0);
+        }
+        let accounts = json!({
+            "openai-codex":[{"accountId":"work","isActive":true},{"accountId":"personal","isActive":false,"data":inactive}],
+            "other":{"metadata":"preserve"}
+        });
+        write(&paths, PI_AUTH, &auth.to_string());
+        write(&paths, PI_ACCOUNTS, &accounts.to_string());
+        let file = if active { PI_AUTH } else { PI_ACCOUNTS };
+        let before = chrono::Utc::now().timestamp_millis();
+        let (outputs, observed) = credential_fixture::probe_with_sources(
+            &paths,
+            "codex",
+            json!({"prefix":"pi", "authPath":format!("~/{file}"), "providerKey":key,
+                "changeDuringRefresh":true,"observeOtherPiLock":true,"reorderPiAccountsDuringRefresh":!active}),
+            &[AuthSource::Pi],
+        );
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        for output in &outputs {
+            assert_eq!(line(output, "Session")["used"], 63.0);
+        }
+        let other = if active { PI_ACCOUNTS } else { PI_AUTH };
+        assert_eq!(
+            observed["locks"],
+            json!([{"path":format!("~/{file}"),"held":true}, {"path":format!("~/{other}"),"held":active}])
+        );
+        let posts = observed["requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "POST")
+            .collect::<Vec<_>>();
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0]["bodyText"].as_str().unwrap().contains(if active {
+            "refresh_token=pi-codex-refresh"
+        } else {
+            "refresh_token=pi-inactive-refresh"
+        }));
+        let mut saved =
+            serde_json::from_slice::<Value>(&fs::read(paths.root.join(file)).unwrap()).unwrap();
+        assert_eq!(
+            saved.as_object_mut().unwrap().remove("concurrentSibling"),
+            Some(json!({"key":"preserve-latest"}))
+        );
+        let mut expected = if active {
+            auth.clone()
+        } else {
+            let mut reordered = accounts.clone();
+            reordered[key].as_array_mut().unwrap().reverse();
+            reordered
+        };
+        let entry = if active {
+            &mut expected[key]
+        } else {
+            &mut expected[key][0]["data"]
+        };
+        let expires = if active {
+            &saved[key]["expires"]
+        } else {
+            &saved[key][0]["data"]["expires"]
+        };
+        assert!(expires.as_i64().unwrap() >= before + 3_600_000);
+        assert!(expires.as_i64().unwrap() <= chrono::Utc::now().timestamp_millis() + 3_600_000);
+        entry["expires"] = expires.clone();
+        entry["access"] = json!("pi-renewed");
+        entry["refresh"] = json!("pi-rotated");
+        assert_eq!(saved, expected);
+        let (other_file, other_doc) = if active {
+            (PI_ACCOUNTS, accounts)
+        } else {
+            (PI_AUTH, auth)
+        };
+        assert_eq!(
+            fs::read_to_string(paths.root.join(other_file)).unwrap(),
+            other_doc.to_string()
+        );
+        assert_eq!(observed["writes"].as_array().unwrap().len(), 1);
+        assert_eq!(observed["writes"][0]["path"], format!("~/{file}"));
+    }
+}
+
+#[test]
+fn pi_codex_refuses_to_save_refresh_if_the_selected_account_switches() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_codex_refuses_to_save_refresh_if_the_selected_account_switches")
+    else {
+        return;
+    };
+    let key = "openai-codex";
+    for active in [true, false] {
+        let mut auth = pi_auth();
+        let mut inactive = auth[key].clone();
+        if active {
+            auth[key]["expires"] = json!(0);
+        } else {
+            inactive["expires"] = json!(0);
+        }
+        let mut accounts = json!({"openai-codex":[
+            {"accountId":"work","isActive":true},
+            {"accountId":"personal","isActive":false,"data":inactive}
+        ]});
+        write(&paths, PI_AUTH, &auth.to_string());
+        write(&paths, PI_ACCOUNTS, &accounts.to_string());
+        let file = if active { PI_AUTH } else { PI_ACCOUNTS };
+        let (outputs, observed) = credential_fixture::probe_with_sources(
+            &paths,
+            "codex",
+            json!({"prefix":"pi", "authPath":format!("~/{file}"), "providerKey":key,"switchPiAccountsDuringRefresh":true}),
+            &[AuthSource::Pi],
+        );
+        assert_eq!(outputs.len(), 2);
+        if active {
+            assert!(!error(&outputs[0]).is_empty());
+        } else {
+            assert_eq!(line(&outputs[0], "Session")["used"], 63.0);
+        }
+        assert!(!error(&outputs[1]).is_empty());
+        assert_eq!(observed["writes"], json!([]));
+        let requests = observed["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), if active { 1 } else { 3 });
+        assert_eq!(requests.last().unwrap()["method"], "POST");
+        accounts[key][0]["isActive"] = json!(false);
+        accounts[key][1]["isActive"] = json!(true);
+        assert_eq!(
+            fs::read_to_string(paths.root.join(PI_ACCOUNTS)).unwrap(),
+            accounts.to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(paths.root.join(PI_AUTH)).unwrap(),
+            auth.to_string()
+        );
+    }
+}
+
+#[test]
+fn pi_codex_auth_only_refresh_does_not_save_when_a_malformed_list_appears() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_codex_auth_only_refresh_does_not_save_when_a_malformed_list_appears")
+    else {
+        return;
+    };
+    let key = "openai-codex";
+    let mut auth = pi_auth();
+    auth[key]["expires"] = json!(0);
+    write(&paths, PI_AUTH, &auth.to_string());
+    let (outputs, observed) = credential_fixture::probe_with_sources(
+        &paths,
+        "codex",
+        json!({"prefix":"pi","authPath":format!("~/{PI_AUTH}"),"providerKey":key,
+            "createMalformedPiListDuringRefresh":true,"observeOtherPiLock":true}),
+        &[AuthSource::Pi],
+    );
+    assert_eq!(outputs.len(), 1);
+    assert!(!error(pi(&outputs)).is_empty());
+    let requests = observed["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["method"], "POST");
+    assert_eq!(
+        observed["locks"],
+        json!([
+            {"path":format!("~/{PI_AUTH}"),"held":true},
+            {"path":format!("~/{PI_ACCOUNTS}"),"held":true}
+        ])
+    );
+    assert_eq!(observed["writes"], json!([]));
+    assert_eq!(
+        fs::read_to_string(paths.root.join(PI_AUTH)).unwrap(),
+        auth.to_string()
+    );
+}
+
+#[test]
+fn pi_list_invalid_labels_do_not_prevent_other_sources_from_probing() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_list_invalid_labels_do_not_prevent_other_sources_from_probing")
+    else {
+        return;
+    };
+    native(&paths);
+    write(&paths, PI_AUTH, &pi_auth().to_string());
+    for (provider, key, metric) in [
+        ("codex", "openai-codex", "Session"),
+        ("copilot", "github-copilot", "Credits"),
+    ] {
+        for raw_label in [r#""\u0085""#, r#""work\uD800""#, r#""\uDC00work""#] {
+            write(
+                &paths,
+                PI_ACCOUNTS,
+                &format!(r#"{{"{key}":[{{"accountId":{raw_label},"isActive":true}}]}}"#),
+            );
+            for sources in [
+                &[AuthSource::Native, AuthSource::Pi][..],
+                &[AuthSource::Native][..],
+            ] {
+                let (outputs, _) =
+                    credential_fixture::probe_with_sources(&paths, provider, json!({}), sources);
+                assert_eq!(
+                    outputs.len(),
+                    sources.len(),
+                    "{provider}, {raw_label}: {outputs:?}"
+                );
+                assert_eq!(outputs[0]["account"]["origin"], "native");
+                line(&outputs[0], metric);
+                if sources.contains(&AuthSource::Pi) {
+                    assert!(!error(pi(&outputs)).is_empty());
+                }
+            }
+        }
+
+        write(
+            &paths,
+            PI_ACCOUNTS,
+            &format!(r#"{{"{key}":[{{"accountId":"work\uD83D\uDE80","isActive":true}}]}}"#),
+        );
+        let (outputs, _) =
+            credential_fixture::probe_with_sources(&paths, provider, json!({}), &[AuthSource::Pi]);
+        assert_eq!(outputs.len(), 1, "{provider}: {outputs:?}");
+        assert_eq!(outputs[0]["account"]["origin"], "pi");
+        assert_eq!(outputs[0]["account"]["name"], "work🚀");
+        line(&outputs[0], metric);
+    }
+}
+
+#[test]
+fn pi_list_reorder_preserves_public_ids_when_names_collide_with_opencode() {
+    use openusage_cli::config::AuthSource;
+    use std::collections::BTreeMap;
+
+    let Some(paths) =
+        hermetic::enter("pi_list_reorder_preserves_public_ids_when_names_collide_with_opencode")
+    else {
+        return;
+    };
+    let credentials = pi_auth();
+    write(&paths, PI_AUTH, &credentials.to_string());
+    write(&paths, AUTH, &auth().to_string());
+    for (provider, pi_key, opencode_key) in [
+        ("codex", "openai-codex", "openai"),
+        ("copilot", "github-copilot", "github-copilot"),
+    ] {
+        write(
+            &paths,
+            ".local/share/opencode/accounts.json",
+            &json!({opencode_key:[
+                {"accountId":"pi:work","isActive":true}, {"accountId":"pi:personal"}
+            ]})
+            .to_string(),
+        );
+        let mut accounts = json!({pi_key:[
+            {"accountId":"work","isActive":true},
+            {"accountId":"personal","data": credentials[pi_key]}
+        ]});
+        let mut first = None;
+        for names in [["work", "personal"], ["personal", "work"]] {
+            write(&paths, PI_ACCOUNTS, &accounts.to_string());
+            let (outputs, _) = credential_fixture::probe_with_sources(
+                &paths,
+                provider,
+                json!({}),
+                &[AuthSource::Pi],
+            );
+            assert_eq!(outputs.len(), 2, "{provider}: {outputs:?}");
+            let ids: BTreeMap<_, _> = outputs
+                .iter()
+                .zip(names)
+                .map(|(output, name)| {
+                    assert_eq!(output["account"]["origin"], "pi");
+                    assert_eq!(output["account"]["name"], name);
+                    (name, output["account"]["id"].as_str().unwrap().to_owned())
+                })
+                .collect();
+            assert_ne!(ids["work"], ids["personal"]);
+            if let Some(expected) = &first {
+                assert_eq!(&ids, expected, "{provider}");
+            } else {
+                first = Some(ids);
+            }
+            accounts[pi_key].as_array_mut().unwrap().reverse();
+        }
+    }
+}
+
+#[test]
+fn pi_account_lists_preserve_auth_only_fallback_without_hiding_list_errors() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_account_lists_preserve_auth_only_fallback_without_hiding_list_errors")
+    else {
+        return;
+    };
+    write(&paths, PI_AUTH, &pi_auth().to_string());
+    for (provider, key) in [("codex", "openai-codex"), ("copilot", "github-copilot")] {
+        for (contents, valid_fallback) in [
+            (" \n\t".to_owned(), true),
+            (json!({"openai": [null]}).to_string(), true),
+            ("{invalid".to_owned(), false),
+            (json!({key: []}).to_string(), false),
+            (json!({key: {}}).to_string(), false),
+            (
+                json!({key: [{"accountId":"a","isActive":true},{"accountId":"b","isActive":true}]})
+                    .to_string(),
+                false,
+            ),
+            (
+                json!({key: [{"accountId":"duplicate","isActive":true},{"accountId":"duplicate"}]})
+                    .to_string(),
+                false,
+            ),
+        ] {
+            write(&paths, PI_ACCOUNTS, &contents);
+            let (outputs, observed) = credential_fixture::probe_with_sources(
+                &paths,
+                provider,
+                json!({}),
+                &[AuthSource::Pi],
+            );
+            assert_eq!(outputs.len(), 1, "{provider}/{contents}: {outputs:?}");
+            if valid_fallback {
+                pi(&outputs);
+                assert!(!observed["requests"].as_array().unwrap().is_empty());
+            } else {
+                assert_eq!(outputs[0]["account"]["origin"], "pi");
+                assert!(!error(&outputs[0]).is_empty());
+                assert_eq!(observed["requests"], json!([]));
+            }
+        }
+    }
+}
+
+#[test]
+fn pi_missing_active_credentials_do_not_prevent_an_inactive_account_from_probing() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) = hermetic::enter(
+        "pi_missing_active_credentials_do_not_prevent_an_inactive_account_from_probing",
+    ) else {
+        return;
+    };
+    let credentials = pi_auth();
+    for (provider, key, label) in [
+        ("codex", "openai-codex", "Session"),
+        ("copilot", "github-copilot", "Credits"),
+    ] {
+        write(
+            &paths,
+            PI_ACCOUNTS,
+            &json!({key:[
+                {"accountId":"missing-active","isActive":true,"data":credentials[key]},
+                {"accountId":"available","isActive":false,"data":credentials[key]}
+            ]})
+            .to_string(),
+        );
+        let (outputs, observed) =
+            credential_fixture::probe_with_sources(&paths, provider, json!({}), &[AuthSource::Pi]);
+        assert_eq!(outputs.len(), 2);
+        assert!(!error(&outputs[0]).is_empty());
+        assert_eq!(line(&outputs[1], label)["used"], 63.0);
+        assert_eq!(
+            observed["requests"].as_array().unwrap().len(),
+            if provider == "codex" { 2 } else { 1 }
+        );
+        assert!(!paths.root.join(PI_AUTH).exists());
+        assert_eq!(observed["writes"], json!([]));
     }
 }
 
@@ -510,6 +979,7 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
         let state = DaemonState::new(plugins, executor, Some(tx))
             .with_enabled_auth_sources(serde_yaml::from_str("default: []").unwrap());
         let path = paths.root.join(PI_AUTH);
+        let accounts_path = paths.root.join(PI_ACCOUNTS);
         let monitor = tokio::spawn(async move {
             for exists in [false, true, false] {
                 for _ in 0..5 {
@@ -534,6 +1004,16 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
                         .find(|file| file.path == path)
                         .expect("Pi subscription collected even without account probes");
                     assert_eq!(pi.existed_at_declaration, exists);
+                    let accounts: Vec<_> = files
+                        .iter()
+                        .filter(|file| file.path == accounts_path)
+                        .collect();
+                    if matches!(provider_id.as_str(), "codex" | "copilot") {
+                        assert_eq!(accounts.len(), 1, "{provider_id}");
+                        assert_eq!(accounts[0].existed_at_declaration, exists);
+                    } else {
+                        assert!(accounts.is_empty(), "{provider_id}");
+                    }
                     ack.send(()).unwrap();
                 }
             }
@@ -542,8 +1022,10 @@ fn pi_subscription_survives_the_daemon_discovery_lifecycle_with_probes_disabled(
             for exists in [false, true, false] {
                 if exists {
                     write(&paths, PI_AUTH, &pi_auth().to_string());
+                    write(&paths, PI_ACCOUNTS, "{}");
                 } else {
                     let _ = fs::remove_file(paths.root.join(PI_AUTH));
+                    let _ = fs::remove_file(paths.root.join(PI_ACCOUNTS));
                 }
                 assert!(state.refresh(None).await.unwrap().is_empty());
                 assert!(state.cached(None).await.is_empty());

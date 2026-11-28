@@ -47,8 +47,9 @@ enabled_auth_sources:
   Claude and OpenRouter overrides. Codex/Copilot support their `auth.json` and
   `accounts.json` candidates; Claude/OpenRouter read only
   `~/.local/share/opencode/auth.json` (see [provider details](plugin-overrides.md#claude-and-openrouter-opencode-credentials)).
-- `pi`: separate Pi accounts for Codex, Copilot, Claude, OpenRouter and OpenCode Go, read from
-  `~/.pi/agent/auth.json`. Their public `account.origin` is `pi` and name is `Pi`.
+- `pi`: separate Pi accounts for Codex, Copilot, Claude, OpenRouter and OpenCode Go,
+  read from `~/.pi/agent/auth.json`. Codex and Copilot also read optional provider
+  lists from `~/.pi/agent/accounts.json`. All have public `account.origin: pi`.
   Codex uses only `openai-codex`, not Pi's newer `openai` OAuth family. See
   [Pi credential formats and locking](plugin-overrides.md#pi-credentials).
 - `claustrum`: separate Claude OAuth, Codex/ChatGPT OAuth and OpenRouter API-key

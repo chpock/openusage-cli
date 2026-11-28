@@ -82,7 +82,7 @@ fn assert_subscriptions(obs: &Value, expected: &[&str]) {
         .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
     let mut expected = expected.to_vec();
-    expected.push("~/.pi/agent/auth.json");
+    expected.extend(["~/.pi/agent/auth.json", "~/.pi/agent/accounts.json"]);
     assert_eq!(subs, expected, "subscription mismatch");
 }
 
@@ -493,7 +493,15 @@ fn codex_override_private_state_stays_inside_closure() {
             "{instance}"
         );
     }
-    assert_eq!(obs["subscriptions"].as_array().unwrap().len(), 5);
+    assert_subscriptions(
+        &obs,
+        &[
+            "~/.local/share/opencode/auth.json",
+            "~/.local/share/opencode/accounts.json",
+            "~/.config/opencode/auth.json",
+            "~/.config/opencode/accounts.json",
+        ],
+    );
 }
 
 // ═══════════════════════════════════════════════════════════════════════

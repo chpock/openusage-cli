@@ -131,6 +131,21 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                         doc.concurrentSibling = {{key:'preserve-latest'}};
                         write(authPath, JSON.stringify(doc));
                     }}
+                    var piAccountsPath = '~/.pi/agent/accounts.json';
+                    if (options.observeOtherPiLock) {{
+                        var other = authPath === piAccountsPath ? '~/.pi/agent/auth.json' : piAccountsPath;
+                        record('locks', {{path:other, held:ctx.host.fs.exists(other + '.lock')}});
+                    }}
+                    if (options.createMalformedPiListDuringRefresh) write(piAccountsPath, '{{bad');
+                    if (options.switchPiAccountsDuringRefresh || options.reorderPiAccountsDuringRefresh) {{
+                        var accounts = JSON.parse(read(piAccountsPath));
+                        if (options.switchPiAccountsDuringRefresh) {{
+                            accounts[providerKey].forEach(function(entry) {{ entry.isActive = !entry.isActive; }});
+                        }} else {{
+                            accounts[providerKey].reverse();
+                        }}
+                        write(piAccountsPath, JSON.stringify(accounts));
+                    }}
                     if (options.corruptDuringRefresh) write(authPath, '{{bad');
                     if (options.replaceLoginDuringRefresh) {{
                         var doc = JSON.parse(read(authPath));

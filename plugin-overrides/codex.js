@@ -125,7 +125,67 @@ var OPENCODE_SOURCES = [
 ];
 var OPENAI_PROVIDER_KEY = "openai";
 var PI_AUTH_PATH = "~/.pi/agent/auth.json";
+var PI_ACCOUNTS_PATH = "~/.pi/agent/accounts.json";
 var PI_PROVIDER_KEY = "openai-codex";
+var PI_ACCOUNTS_ERROR_REF = "pi:accounts-error";
+
+function piAccountPreparationRef(accountId) {
+  return "pi:account:" + JSON.stringify(accountId);
+}
+
+function readPiAccounts(ctx) {
+  var file = selectedReadJsonFile(ctx, PI_ACCOUNTS_PATH, "missing", "Pi accounts", true);
+  if (file.kind === "error") throw "Failed to read or parse Pi accounts.json.";
+  return file.kind === "value" ? file.doc : {};
+}
+
+function piAccountEntries(doc) {
+  var entries = doc[PI_PROVIDER_KEY];
+  if (entries === undefined) return null;
+  if (!Array.isArray(entries)) throw "Pi accounts.json: '" + PI_PROVIDER_KEY + "' must be a list of account entries.";
+  for (var entry of entries) {
+    if (!isPlainObject(entry) || !isNonEmptyString(entry.accountId) ||
+        !entry.accountId.isWellFormed() || /^[\s\u0085]*$/.test(entry.accountId) ||
+        (entry.isActive !== undefined && typeof entry.isActive !== "boolean")) {
+      throw "Pi accounts.json: each entry needs a nonblank accountId with valid Unicode and a boolean isActive when present.";
+    }
+  }
+  var error = validateSelectedAccountsEntries(entries);
+  if (error) throw "Pi accounts.json: " + error;
+  return entries;
+}
+
+function withPiRouteLocks(ctx, route, operation) {
+  var fs = ctx.host.fs;
+  if (route.readSource === "auth") {
+    // Keep account selection (including the absence of a list) and the active credential stable.
+    return fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      return fs.withAuthFileLock(PI_AUTH_PATH, operation);
+    });
+  }
+  return fs.withAuthFileLock(route.path, operation);
+}
+
+function readPiRouteBlock(ctx, route) {
+  var doc = readPiAccounts(ctx);
+  var entries = piAccountEntries(doc);
+  if (route.piListId === undefined) {
+    if (entries !== null) throw "Pi Codex account list appeared after discovery.";
+  } else {
+    var entry = entries && entries.find(function (candidate) {
+      return candidate.accountId.trim() === route.piListId;
+    });
+    if (!entry || (entry.isActive === true) !== (route.readSource === "auth")) {
+      throw "Selected Pi Codex account is no longer available in the same file.";
+    }
+    if (route.readSource === "accounts") return { doc: doc, block: entry.data };
+  }
+  var file = selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+  if (file.kind !== "value" || file.doc[PI_PROVIDER_KEY] === undefined) {
+    throw "Pi Codex credentials in auth.json are unavailable.";
+  }
+  return { doc: file.doc, block: file.doc[PI_PROVIDER_KEY] };
+}
 
 function nativePreparationRef(id) {
   return "native:" + JSON.stringify(id);
@@ -194,7 +254,7 @@ function selectedReadAuthCredential(ctx, authPath) {
 
 function validateSelectedAccountsEntries(entries) {
   var activeCount = 0;
-  var seenAccountIds = {};
+  var seenAccountIds = Object.create(null);
   for (var index = 0; index < entries.length; index++) {
     var entry = entries[index];
     if (!isPlainObject(entry)) continue;
@@ -442,26 +502,54 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     }
   }
 
-  var piResult;
-  try {
-    piResult = fs.exists(PI_AUTH_PATH) ? fs.withAuthFileLock(PI_AUTH_PATH, function () {
-      return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
-    }) : { kind: "missing" };
-  } catch (_) {
-    piResult = { kind: "error" };
+  function reservePiId(preferred) {
+    var id = preferred;
+    if (!id || usedRouteIds[id]) {
+      var index = 0;
+      do { id = "pi-" + index++; } while (usedRouteIds[id]);
+    }
+    usedRouteIds[id] = true;
+    return id;
   }
-  if (piResult.kind === "error" || (piResult.kind === "value" && piResult.doc[PI_PROVIDER_KEY] !== undefined)) {
-    var piIndex = 0;
-    while (usedRouteIds["pi-" + piIndex]) piIndex++;
-    var piId = "pi-" + piIndex;
-    var parsedPi = piResult.kind === "value" ? parseCredentialObject(piResult.doc[PI_PROVIDER_KEY], "pi") : { error: "Failed to read or parse Pi auth.json." };
-    routes[piId] = parsedPi.error ? { type: "error", error: parsedPi.error } : {
-      origin: "pi", path: PI_AUTH_PATH, providerKey: PI_PROVIDER_KEY,
-      accountId: parsedPi.accountIdFromBlock, credentialAccountId: parsedPi.accountIdFromBlock,
-      credential: parsedPi.credential, type: "ready", persistFailed: false,
-      readSource: "auth", persistSource: "pi"
-    };
-    accounts.push(buildAccountDescriptor(piId, "Pi", parsedPi.accountIdFromBlock, "pi", "pi:" + PI_PROVIDER_KEY));
+
+  try {
+    var piEntries = fs.exists(PI_ACCOUNTS_PATH) ? fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      return piAccountEntries(readPiAccounts(ctx));
+    }) : null;
+    if (piEntries !== null) {
+      var piRouteIds = Object.create(null);
+      var labels = piEntries.map(function (entry) { return entry.accountId.trim(); }).sort();
+      for (var label of labels) piRouteIds[label] = reservePiId("pi:" + label);
+      for (var piEntry of piEntries) {
+        var declaredId = piEntry.accountId.trim();
+        accounts.push(preparedRouteDescriptor(piRouteIds[declaredId], declaredId, declaredId,
+          "pi", piAccountPreparationRef(declaredId), piEntry.isActive === true));
+      }
+    } else {
+      var piResult;
+      try {
+        piResult = fs.exists(PI_AUTH_PATH) ? fs.withAuthFileLock(PI_AUTH_PATH, function () {
+          return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+        }) : { kind: "missing" };
+      } catch (_) {
+        piResult = { kind: "error" };
+      }
+      if (piResult.kind === "error" || (piResult.kind === "value" && piResult.doc[PI_PROVIDER_KEY] !== undefined)) {
+        var piId = reservePiId();
+        var parsedPi = piResult.kind === "value" ? parseCredentialObject(piResult.doc[PI_PROVIDER_KEY], "pi") : { error: "Failed to read or parse Pi auth.json." };
+        routes[piId] = parsedPi.error ? { type: "error", error: parsedPi.error } : {
+          origin: "pi", path: PI_AUTH_PATH, providerKey: PI_PROVIDER_KEY,
+          accountId: parsedPi.accountIdFromBlock, credentialAccountId: parsedPi.accountIdFromBlock,
+          credential: parsedPi.credential, type: "ready", persistFailed: false,
+          readSource: "auth", persistSource: "pi"
+        };
+        accounts.push(buildAccountDescriptor(piId, "Pi", parsedPi.accountIdFromBlock, "pi", "pi:" + PI_PROVIDER_KEY));
+      }
+    }
+  } catch (error) {
+    var piErrorId = reservePiId();
+    routes[piErrorId] = { type: "error", error: String(error) };
+    accounts.push(buildAccountDescriptor(piErrorId, "Pi", undefined, "pi", PI_ACCOUNTS_ERROR_REF));
   }
   if (ctx.host.claustrum) {
     try {
@@ -613,29 +701,57 @@ function patchPrepareAccount(ctx, descriptor) {
     return preparedRouteDescriptor(id, declaredAccountId, declaredAccountId, "opencode", preparationRef, isActive);
   }
 
+  if (descriptor.origin === "pi" && preparationRef === PI_ACCOUNTS_ERROR_REF) {
+    ctx.host.fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      piAccountEntries(readPiAccounts(ctx));
+    });
+    throw "Pi accounts.json changed since discovery.";
+  }
+
+  var piListId = descriptor.stableSubjectKey;
+  if (descriptor.origin === "pi" && isNonEmptyString(piListId) &&
+      preparationRef === piAccountPreparationRef(piListId)) {
+    if (!validateRouteDescriptor(descriptor, id, "pi", piListId, preparationRef)) {
+      throw "Pi account routing metadata changed.";
+    }
+    var active = descriptor.isActive;
+    var route = {
+      origin: "pi", path: active ? PI_AUTH_PATH : PI_ACCOUNTS_PATH, providerKey: PI_PROVIDER_KEY,
+      piListId: piListId, type: "ready", persistFailed: false,
+      readSource: active ? "auth" : "accounts", persistSource: "pi"
+    };
+    var parsed = withPiRouteLocks(ctx, route, function () {
+      return parseCredentialObject(readPiRouteBlock(ctx, route).block, "pi");
+    });
+    if (parsed.error) throw parsed.error;
+    route.accountId = parsed.accountIdFromBlock;
+    route.credentialAccountId = parsed.accountIdFromBlock;
+    route.credential = parsed.credential;
+    routes[id] = route;
+    return preparedRouteDescriptor(id, piListId, piListId, "pi", preparationRef, active);
+  }
+
   if (preparationRef === "pi:" + PI_PROVIDER_KEY) {
     if (descriptor.origin !== "pi" || !/^pi-[0-9]+$/.test(id) ||
         descriptor.sourceRef !== "pi-auth:" + id) {
       throw "Pi account routing metadata changed.";
     }
-    var piFile = ctx.host.fs.withAuthFileLock(PI_AUTH_PATH, function () {
-      return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+    var authOnly = {
+      origin: "pi", path: PI_AUTH_PATH, providerKey: PI_PROVIDER_KEY,
+      type: "ready", persistFailed: false, readSource: "auth", persistSource: "pi"
+    };
+    var piCredential = withPiRouteLocks(ctx, authOnly, function () {
+      return parseCredentialObject(readPiRouteBlock(ctx, authOnly).block, "pi");
     });
-    if (piFile.kind !== "value" || piFile.doc[PI_PROVIDER_KEY] === undefined) {
-      throw piFile.error || "Pi Codex credentials are no longer available.";
-    }
-    var piCredential = parseCredentialObject(piFile.doc[PI_PROVIDER_KEY], "pi");
     if (piCredential.error) throw piCredential.error;
     var piSubject = piCredential.accountIdFromBlock;
     if (!validateRouteDescriptor(descriptor, id, "pi", piSubject, preparationRef)) {
       throw "Pi account identity changed.";
     }
-    routes[id] = {
-      origin: "pi", path: PI_AUTH_PATH, providerKey: PI_PROVIDER_KEY,
-      accountId: piSubject, credentialAccountId: piSubject,
-      credential: piCredential.credential, type: "ready", persistFailed: false,
-      readSource: "auth", persistSource: "pi"
-    };
+    authOnly.accountId = piSubject;
+    authOnly.credentialAccountId = piSubject;
+    authOnly.credential = piCredential.credential;
+    routes[id] = authOnly;
     return preparedRouteDescriptor(id, "Pi", piSubject, "pi", preparationRef, true);
   }
 
@@ -776,7 +892,7 @@ function patchRefreshToken(originalRefreshToken, ctx, authState) {
     return current.auth.tokens.access_token;
   }
   if (route.origin === "pi") {
-    return ctx.host.fs.withAuthFileLock(route.path, function () {
+    return withPiRouteLocks(ctx, route, function () {
       var scoped = Object.create(ctx);
       var util = Object.create(ctx.util);
       util.request = function (request) {
@@ -878,7 +994,7 @@ function patchReloadAuthState(original, ctx, authState) {
   if (!authState || (authState.source !== "opencode" && authState.source !== "pi")) return original(ctx, authState);
   var route = routes[ctx.account.id];
   if (route.origin === "pi") {
-    return ctx.host.fs.withAuthFileLock(route.path, function () {
+    return withPiRouteLocks(ctx, route, function () {
       var result = reloadRouteState(ctx, authState, route);
       if (route.credential.expiresAt <= Date.now() + 300000) {
         // Native treats "changed" as usable without refresh, even after HTTP 401.
@@ -1006,6 +1122,14 @@ function readAccountsEntry(ctx, path, providerKey, index) {
 }
 
 function reloadCredentialFromRoute(ctx, route) {
+  if (route.origin === "pi") {
+    var parsedPi = parseCredentialObject(readPiRouteBlock(ctx, route).block, "pi");
+    if (parsedPi.error) throw parsedPi.error;
+    if (parsedPi.accountIdFromBlock !== route.credentialAccountId) {
+      throw "Pi Codex credential identity changed.";
+    }
+    return parsedPi.credential;
+  }
   if (route.readSource === "accounts") {
     var entry = readAccountsEntry(ctx, route.accountsPath, route.providerKey, route.accountsIndex);
     if (!entry) return null;
@@ -1151,8 +1275,8 @@ function persistToAccountsFile(ctx, path, providerKey, index, tokens, declaredAc
 
 function persistPiTokens(ctx, route, tokens) {
   try {
-    var doc = JSON.parse(ctx.host.fs.readText(route.path));
-    var block = doc[route.providerKey];
+    var selected = readPiRouteBlock(ctx, route);
+    var block = selected.block;
     var parsed = parseCredentialObject(block, "pi");
     if (parsed.error || parsed.accountIdFromBlock !== route.credentialAccountId ||
         block.access.trim() !== route.selected.access || block.refresh.trim() !== route.selected.refresh || block.expires !== route.selected.expires) return false;
@@ -1160,7 +1284,7 @@ function persistPiTokens(ctx, route, tokens) {
     block.access = tokens.access_token;
     if (isNonEmptyString(tokens.refresh_token)) block.refresh = tokens.refresh_token;
     block.expires = tokens.expiresAt;
-    ctx.host.fs.writeText(route.path, JSON.stringify(doc));
+    ctx.host.fs.writeText(route.path, JSON.stringify(selected.doc));
     route.selected = { access: block.access, refresh: block.refresh, expires: block.expires };
     return true;
   } catch (_) {
@@ -1195,6 +1319,7 @@ for (var si = 0; si < OPENCODE_SOURCES.length; si++) {
 }
 
 globalThis.__openusage_ctx.host.fs.subscribeFile(PI_AUTH_PATH);
+globalThis.__openusage_ctx.host.fs.subscribeFile(PI_ACCOUNTS_PATH);
 globalThis.patchNeedsRefresh = patchNeedsRefresh;
 globalThis.patchQueryTokenUsage = patchQueryTokenUsage;
 globalThis.patchDiscoverAccounts = discoverAccounts;

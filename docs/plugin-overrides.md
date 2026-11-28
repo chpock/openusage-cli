@@ -253,12 +253,13 @@ specified below.
 
 ### Pi credentials
 
-Codex, Copilot, Claude, OpenRouter and OpenCode Go read **only**
-`~/.pi/agent/auth.json` for Pi credentials. This fixed path is not overridden by
-`PI_CODING_AGENT_DIR`. Each present provider entry adds a distinct `pi-0` account
-with `origin: "pi"` and name `Pi`; a collision with an existing Codex/Copilot
-route reserves the next free `pi-*` identifier. Selection remains in the core.
-Selected Pi credentials never fall back to OpenCode or native credentials.
+Codex, Copilot, Claude, OpenRouter and OpenCode Go read `~/.pi/agent/auth.json`.
+Codex and Copilot also support the optional `~/.pi/agent/accounts.json` described
+below. Neither path is overridden by `PI_CODING_AGENT_DIR`. Without a provider
+list, a present `auth.json` entry adds an account named `Pi` with ID `pi-0`;
+a collision with an existing Codex/Copilot route reserves the next free `pi-*`
+ID. Both single and listed accounts have `origin: "pi"` and are selected by the
+core. A selected Pi account never falls back to OpenCode or native credentials.
 
 | Usage provider | Pi provider key | Accepted credential |
 | --- | --- | --- |
@@ -281,14 +282,37 @@ writes Pi credentials. OpenCode Go reuses the native official usage API; its
 original OpenCode credential/database/history paths remain the `native` account,
 not an additional `opencode` source.
 
-All five overrides subscribe to the Pi file during evaluation, even when absent
-or excluded from account probes. Missing/whitespace-only files and absent provider
-keys add no Pi account. Unreadable/malformed documents and invalid present entries
-produce Pi error accounts; other sources still probe independently.
+#### Codex and Copilot account lists
 
-Pi reads take a short shared lease. Claude/Codex refresh holds the same lease
-through rereading the selected entry, deciding whether another holder already
-supplied usable credentials, requesting refresh and saving. Unchanged rejected
+`~/.pi/agent/accounts.json` maps `openai-codex` and `github-copilot` to separate
+lists. Each entry has a unique, nonempty `accountId` used as its account name.
+Exactly one entry per list must have `isActive: true`. That entry reads the
+provider's credential from `auth.json`; its own `data` is ignored. Each inactive
+entry (`isActive: false` or omitted) contains its Pi OAuth credential in `data`,
+with the fields in the table above. For Codex, `data.accountId` is the ChatGPT
+account ID; it is separate from the outer `accountId` label. Listed account IDs
+use `pi:<accountId>` unless that ID collides with an existing route.
+
+If the list file is missing or whitespace-only, or the provider key is absent,
+the override uses `auth.json` alone. A malformed file or invalid provider list
+produces a Pi error instead of falling back. An invalid credential in a valid
+list affects only that entry. Copilot never writes either Pi file. Codex saves
+active credentials to `auth.json` and inactive credentials to the selected
+`data` block in `accounts.json`. If the selected entry changes files or the
+credential is replaced before saving, the refresh fails without writing.
+
+All five overrides subscribe to `auth.json`; Codex and Copilot also subscribe to
+`accounts.json`. Subscriptions include absent files and still apply when Pi
+probes are disabled. A missing or whitespace-only `auth.json` or an absent
+provider key adds no single-file account. Invalid Pi credentials do not prevent
+other sources from being probed.
+
+Pi reads take a short lease on each file they use. When Codex or Copilot selects
+`auth.json`, it locks `accounts.json` first. This keeps the active selection, or
+the absence of a provider list, stable while it reads the credential. An inactive
+listed account needs only the `accounts.json` lock. Claude and Codex hold the required locks
+through rereading the credential, deciding whether another holder already supplied
+usable credentials, requesting refresh and saving. Unchanged rejected
 tokens and changed but expired tokens still refresh. Only the selected entry's
 token fields and expiry change; sibling providers and metadata are preserved.
 Claude preserves Pi's five-minute renewal margin; Codex writes the expiry returned

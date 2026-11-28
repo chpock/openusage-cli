@@ -23,6 +23,8 @@ const OPENCODE_ACCOUNTS: &str = ".local/share/opencode/accounts.json";
 const CONFIG_OPENCODE_AUTH: &str = ".config/opencode/auth.json";
 const CONFIG_OPENCODE_ACCOUNTS: &str = ".config/opencode/accounts.json";
 const PI_AUTH_VIRTUAL: &str = "~/.pi/agent/auth.json";
+const PI_ACCOUNTS: &str = ".pi/agent/accounts.json";
+const PI_ACCOUNTS_VIRTUAL: &str = "~/.pi/agent/accounts.json";
 const OPENCODE_AUTH_VIRTUAL: &str = "~/.local/share/opencode/auth.json";
 const OPENCODE_ACCOUNTS_VIRTUAL: &str = "~/.local/share/opencode/accounts.json";
 const CONFIG_OPENCODE_AUTH_VIRTUAL: &str = "~/.config/opencode/auth.json";
@@ -193,6 +195,7 @@ fn source_reads(filesystem: &Value) -> Vec<String> {
             path.contains("opencode/auth.json")
                 || path.contains("opencode/accounts.json")
                 || path.contains(".pi/agent/auth.json")
+                || path.contains(".pi/agent/accounts.json")
         })
         .map(str::to_string)
         .collect()
@@ -208,6 +211,7 @@ fn source_locks(filesystem: &Value) -> Vec<String> {
             path.contains("opencode/auth.json")
                 || path.contains("opencode/accounts.json")
                 || path.contains(".pi/agent/auth.json")
+                || path.contains(".pi/agent/accounts.json")
         })
         .map(str::to_string)
         .collect()
@@ -300,11 +304,12 @@ fn maintained_adapters_prepare_pi_from_only_the_selected_locked_auth_file() {
             vec![PI_AUTH_VIRTUAL],
             "{plugin_id}"
         );
-        assert_eq!(
-            source_locks(hydration),
-            vec![PI_AUTH_VIRTUAL],
-            "{plugin_id}"
-        );
+        let expected_locks = if OPENCODE_ACCOUNT_ADAPTERS.contains(&plugin_id) {
+            vec![PI_ACCOUNTS_VIRTUAL, PI_AUTH_VIRTUAL]
+        } else {
+            vec![PI_AUTH_VIRTUAL]
+        };
+        assert_eq!(source_locks(hydration), expected_locks, "{plugin_id}");
         let observed = credential_fixture::observed(&paths);
         assert!(
             observed["requests"]
@@ -313,6 +318,43 @@ fn maintained_adapters_prepare_pi_from_only_the_selected_locked_auth_file() {
                 .iter()
                 .all(|request| { request["headers"]["Authorization"] == expected_token }),
             "{plugin_id}: {observed}"
+        );
+        run.close();
+    }
+}
+
+#[test]
+fn pi_auth_only_selection_is_rejected_when_a_provider_list_appears_after_discovery() {
+    let Some(paths) = hermetic::enter(
+        "pi_auth_only_selection_is_rejected_when_a_provider_list_appears_after_discovery",
+    ) else {
+        return;
+    };
+    let credentials = pi_auth();
+    write_json(&paths, PI_AUTH, &credentials);
+    for (plugin_id, key) in [("codex", "openai-codex"), ("copilot", "github-copilot")] {
+        if paths.root.join(PI_ACCOUNTS).exists() {
+            std::fs::remove_file(paths.root.join(PI_ACCOUNTS)).unwrap();
+        }
+        let accounts = json!({key: [{"accountId":"work","isActive":true}]});
+        let run = start_run(
+            &paths,
+            plugin_id,
+            json!({}),
+            Some((PI_ACCOUNTS_VIRTUAL.to_owned(), accounts.to_string())),
+        );
+        let first = run.refresh(&[AuthSource::Pi]);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            has_error(assert_output_account(&first, "pi-0", "pi")),
+            "{first:?}"
+        );
+        assert_eq!(credential_fixture::observed(&paths)["requests"], json!([]));
+        let next = run.refresh(&[AuthSource::Pi]);
+        assert_eq!(next.len(), 1, "{next:?}");
+        assert!(
+            !has_error(assert_output_account(&next, "pi:work", "pi")),
+            "{next:?}"
         );
         run.close();
     }

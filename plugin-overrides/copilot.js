@@ -65,6 +65,8 @@ var ROUTE_REGISTRY = {};
 
 var COPILOT_PROVIDER_KEY = "github-copilot";
 var PI_AUTH_PATH = "~/.pi/agent/auth.json";
+var PI_ACCOUNTS_PATH = "~/.pi/agent/accounts.json";
+var PI_ACCOUNTS_ERROR_REF = "pi:accounts-error";
 var OPENCODE_SOURCES = [
   {
     authPath: "~/.local/share/opencode/auth.json",
@@ -75,6 +77,51 @@ var OPENCODE_SOURCES = [
     accountsPath: "~/.config/opencode/accounts.json"
   }
 ];
+
+function piAccountPreparationRef(accountId) {
+  return "pi:account:" + JSON.stringify(accountId);
+}
+
+function readPiAccountEntries(ctx) {
+  var file = selectedReadJsonFile(ctx, PI_ACCOUNTS_PATH, "missing", "Pi accounts", true);
+  if (file.kind === "error") throw "Failed to read or parse Pi accounts.json.";
+  var entries = file.kind === "value" ? file.doc[COPILOT_PROVIDER_KEY] : undefined;
+  if (entries === undefined) return null;
+  if (!Array.isArray(entries)) throw "Pi accounts.json: '" + COPILOT_PROVIDER_KEY + "' must be a list of account entries.";
+  for (var entry of entries) {
+    if (!isPlainObject(entry) || !isNonEmptyString(entry.accountId) ||
+        !entry.accountId.isWellFormed() || /^[\s\u0085]*$/.test(entry.accountId) ||
+        (entry.isActive !== undefined && typeof entry.isActive !== "boolean")) {
+      throw "Pi accounts.json: each entry needs a nonblank accountId with valid Unicode and a boolean isActive when present.";
+    }
+  }
+  var error = validateSelectedAccountsEntries(entries);
+  if (error) throw "Pi accounts.json: " + error;
+  return entries;
+}
+
+function parsePiToken(entry) {
+  if (!isPlainObject(entry) || entry.type !== "oauth" || typeof entry.access !== "string" ||
+      !isNonEmptyString(entry.refresh) || !entry.refresh.trim() ||
+      typeof entry.expires !== "number" || !Number.isFinite(entry.expires) || entry.expires < 0) {
+    return { error: "Invalid Pi github-copilot OAuth credentials." };
+  }
+  if (entry.enterpriseUrl !== undefined && entry.enterpriseUrl !== "" && entry.enterpriseUrl !== "github.com") {
+    return { error: "Pi Copilot Enterprise credentials are not supported." };
+  }
+  // Pi stores the GitHub token in refresh; access is an inference-only token.
+  return { token: entry.refresh.trim() };
+}
+
+function readPiAuthToken(ctx) {
+  return ctx.host.fs.withAuthFileLock(PI_AUTH_PATH, function () {
+    var file = selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+    if (file.kind !== "value" || file.doc[COPILOT_PROVIDER_KEY] === undefined) {
+      throw file.error || "Pi Copilot credentials are no longer available.";
+    }
+    return parsePiToken(file.doc[COPILOT_PROVIDER_KEY]);
+  });
+}
 
 function nativePreparationRef(id) {
   return "native:" + JSON.stringify(id);
@@ -136,7 +183,7 @@ function selectedReadAuthToken(ctx, authPath) {
 
 function validateSelectedAccountsEntries(entries) {
   var activeCount = 0;
-  var seenAccountIds = {};
+  var seenAccountIds = Object.create(null);
   for (var index = 0; index < entries.length; index++) {
     var entry = entries[index];
     if (!isPlainObject(entry)) continue;
@@ -400,36 +447,49 @@ function discoverAccounts(ctx, originalDiscoverAccounts) {
     }
   }
 
-  var piResult;
-  try {
-    piResult = fs.exists(PI_AUTH_PATH) ? fs.withAuthFileLock(PI_AUTH_PATH, function () {
-      return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
-    }) : { kind: "missing" };
-  } catch (_) {
-    piResult = { kind: "error" };
+  function reservePiId(preferred) {
+    var id = preferred;
+    if (!id || usedRouteIds[id]) {
+      var index = 0;
+      do { id = "pi-" + index++; } while (usedRouteIds[id]);
+    }
+    usedRouteIds[id] = true;
+    return id;
   }
-  if (piResult.kind === "error" || (piResult.kind === "value" && piResult.doc[COPILOT_PROVIDER_KEY] !== undefined)) {
-    var piIndex = 0;
-    while (usedRouteIds["pi-" + piIndex]) piIndex++;
-    var piId = "pi-" + piIndex;
-    var route = { path: PI_AUTH_PATH, origin: "pi" };
-    if (piResult.kind === "error") {
-      route.error = "Failed to read or parse Pi auth.json.";
+
+  try {
+    var piEntries = fs.exists(PI_ACCOUNTS_PATH) ? fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      return readPiAccountEntries(ctx);
+    }) : null;
+    if (piEntries !== null) {
+      var piRouteIds = Object.create(null);
+      var labels = piEntries.map(function (entry) { return entry.accountId.trim(); }).sort();
+      for (var label of labels) piRouteIds[label] = reservePiId("pi:" + label);
+      for (var piEntry of piEntries) {
+        var declaredId = piEntry.accountId.trim();
+        accounts.push(preparedRouteDescriptor(piRouteIds[declaredId], declaredId, declaredId,
+          "pi", piAccountPreparationRef(declaredId), piEntry.isActive === true));
+      }
     } else {
-      var entry = piResult.doc[COPILOT_PROVIDER_KEY];
-      if (!isPlainObject(entry) || entry.type !== "oauth" || typeof entry.access !== "string" ||
-          !isNonEmptyString(entry.refresh) || !entry.refresh.trim() ||
-          typeof entry.expires !== "number" || !Number.isFinite(entry.expires) || entry.expires < 0) {
-        route.error = "Invalid Pi github-copilot OAuth credentials.";
-      } else if (entry.enterpriseUrl !== undefined && entry.enterpriseUrl !== "" && entry.enterpriseUrl !== "github.com") {
-        route.error = "Pi Copilot Enterprise credentials are not supported.";
-      } else {
-        // Pi stores the GitHub token in refresh; access is an inference-only token.
-        route.token = entry.refresh.trim();
+      var piResult;
+      try {
+        piResult = fs.exists(PI_AUTH_PATH) ? fs.withAuthFileLock(PI_AUTH_PATH, function () {
+          return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+        }) : { kind: "missing" };
+      } catch (_) {
+        piResult = { kind: "error" };
+      }
+      if (piResult.kind === "error" || (piResult.kind === "value" && piResult.doc[COPILOT_PROVIDER_KEY] !== undefined)) {
+        var piId = reservePiId();
+        var parsed = piResult.kind === "value" ? parsePiToken(piResult.doc[COPILOT_PROVIDER_KEY]) : { error: "Failed to read or parse Pi auth.json." };
+        ROUTE_REGISTRY[piId] = { path: PI_AUTH_PATH, origin: "pi", error: parsed.error, token: parsed.token };
+        accounts.push(buildAccountDescriptor(piId, "Pi", piId, "pi", "pi:" + COPILOT_PROVIDER_KEY));
       }
     }
-    ROUTE_REGISTRY[piId] = route;
-    accounts.push(buildAccountDescriptor(piId, "Pi", piId, "pi", "pi:" + COPILOT_PROVIDER_KEY));
+  } catch (error) {
+    var piErrorId = reservePiId();
+    ROUTE_REGISTRY[piErrorId] = { error: String(error) };
+    accounts.push(buildAccountDescriptor(piErrorId, "Pi", undefined, "pi", PI_ACCOUNTS_ERROR_REF));
   }
   return accounts;
 }
@@ -549,33 +609,52 @@ function patchPrepareAccount(ctx, descriptor) {
     return preparedRouteDescriptor(id, declaredAccountId, declaredAccountId, "opencode", preparationRef, isActive);
   }
 
+  if (descriptor.origin === "pi" && preparationRef === PI_ACCOUNTS_ERROR_REF) {
+    ctx.host.fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      readPiAccountEntries(ctx);
+    });
+    throw "Pi accounts.json changed since discovery.";
+  }
+
+  var piListId = descriptor.stableSubjectKey;
+  if (descriptor.origin === "pi" && isNonEmptyString(piListId) &&
+      preparationRef === piAccountPreparationRef(piListId)) {
+    if (!validateRouteDescriptor(descriptor, id, "pi", piListId, preparationRef)) {
+      throw "Pi account routing metadata changed.";
+    }
+    var active = descriptor.isActive;
+    var parsed = ctx.host.fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      var entries = readPiAccountEntries(ctx);
+      var entry = entries && entries.find(function (candidate) {
+        return candidate.accountId.trim() === piListId;
+      });
+      if (!entry || (entry.isActive === true) !== active) {
+        throw "Selected Pi Copilot account is no longer available in the same file.";
+      }
+      return active ? readPiAuthToken(ctx) : parsePiToken(entry.data);
+    });
+    if (parsed.error) throw parsed.error;
+    ROUTE_REGISTRY[id] = { path: active ? PI_AUTH_PATH : PI_ACCOUNTS_PATH, origin: "pi", token: parsed.token };
+    return preparedRouteDescriptor(id, piListId, piListId, "pi", preparationRef, active);
+  }
+
   if (preparationRef === "pi:" + COPILOT_PROVIDER_KEY) {
     if (descriptor.origin !== "pi" || !/^pi-[0-9]+$/.test(id) ||
         descriptor.sourceRef !== "pi-auth:" + id) {
       throw "Pi account routing metadata changed.";
     }
-    var piFile = ctx.host.fs.withAuthFileLock(PI_AUTH_PATH, function () {
-      return selectedReadJsonFile(ctx, PI_AUTH_PATH, "missing", "Pi auth", true);
+    var piCredential = ctx.host.fs.withAuthFileLock(PI_ACCOUNTS_PATH, function () {
+      if (readPiAccountEntries(ctx) !== null) throw "Pi Copilot account list appeared after discovery.";
+      return readPiAuthToken(ctx);
     });
-    if (piFile.kind !== "value" || piFile.doc[COPILOT_PROVIDER_KEY] === undefined) {
-      throw piFile.error || "Pi Copilot credentials are no longer available.";
-    }
-    var piEntry = piFile.doc[COPILOT_PROVIDER_KEY];
-    if (!isPlainObject(piEntry) || piEntry.type !== "oauth" || typeof piEntry.access !== "string" ||
-        !isNonEmptyString(piEntry.refresh) || !piEntry.refresh.trim() ||
-        typeof piEntry.expires !== "number" || !Number.isFinite(piEntry.expires) || piEntry.expires < 0) {
-      throw "Invalid Pi github-copilot OAuth credentials.";
-    }
-    if (piEntry.enterpriseUrl !== undefined && piEntry.enterpriseUrl !== "" && piEntry.enterpriseUrl !== "github.com") {
-      throw "Pi Copilot Enterprise credentials are not supported.";
-    }
+    if (piCredential.error) throw piCredential.error;
     if (!validateRouteDescriptor(descriptor, id, "pi", id, preparationRef)) {
       throw "Pi account identity changed.";
     }
     ROUTE_REGISTRY[id] = {
       path: PI_AUTH_PATH,
       origin: "pi",
-      token: piEntry.refresh.trim(),
+      token: piCredential.token,
       error: null,
       readSource: "auth"
     };
@@ -626,6 +705,7 @@ for (var sj = 0; sj < OPENCODE_SOURCES.length; sj++) {
 }
 
 globalThis.__openusage_ctx.host.fs.subscribeFile(PI_AUTH_PATH);
+globalThis.__openusage_ctx.host.fs.subscribeFile(PI_ACCOUNTS_PATH);
 globalThis.patchDiscoverAccounts = discoverAccounts;
 globalThis.patchPrepareAccount = patchPrepareAccount;
 return patchLoadToken;
