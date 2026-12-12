@@ -1,4 +1,4 @@
-.PHONY: help build test ci-compact query run-daemon deb deb-docker rpm packages release-tag aur clean
+.PHONY: help build test ci-compact query run-daemon deb deb-docker rpm packages changelog-check release-tag aur clean
 
 CARGO ?= cargo
 DOCKER ?= docker
@@ -7,6 +7,7 @@ PORT ?= 0
 REFRESH_INTERVAL_SECS ?= 300
 VERBOSE ?= 0
 CI_LOG_DIR ?= .ci-logs
+export VERSION
 
 # Optional: set these when needed
 PLUGINS_DIR ?=
@@ -41,7 +42,8 @@ help:
 	@printf "  make deb-docker   Build and installation-check .deb in Debian 13\n"
 	@printf "  make rpm          Build .rpm package (cargo-generate-rpm)\n"
 	@printf "  make packages     Build both .deb and .rpm\n"
-		@printf "  make release-tag VERSION=X.Y.Z  Create release tag\n"
+	@printf "  make changelog-check VERSION=X.Y.Z  Preview committed release notes\n"
+	@printf "  make release-tag VERSION=X.Y.Z      Create tag after checking notes\n"
 	@printf "  make aur VERSION=X.Y.Z  Generate AUR package files\n\n"
 	@printf "  make clean        Remove build artifacts\n"
 	@printf "\nRun variables (optional):\n"
@@ -104,22 +106,20 @@ rpm:
 
 packages: deb rpm
 
+changelog-check:
+	@bash dist/scripts/release-notes.sh "v$${VERSION:-}"
+
 release-tag:
-	@if [ -z "$(VERSION)" ]; then \
-		printf "VERSION is required (example: make release-tag VERSION=0.2.0)\\n" >&2; \
-		exit 1; \
-	fi
-	@if ! printf "%s" "$(VERSION)" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$$'; then \
-		printf "VERSION must match X.Y.Z; got: %s\\n" "$(VERSION)" >&2; \
-		exit 1; \
-	fi
-	@if git rev-parse -q --verify "refs/tags/v$(VERSION)" >/dev/null; then \
-		printf "Tag v%s already exists\\n" "$(VERSION)" >&2; \
-		exit 1; \
-	fi
-	@git tag "v$(VERSION)"
-	@printf "Created tag v%s\n" "$(VERSION)"
-	@printf "Push it with: git push origin v%s\n" "$(VERSION)"
+	@set -eu; \
+		tag="v$${VERSION:-}"; \
+		bash dist/scripts/release-notes.sh "$$tag" >/dev/null; \
+		if git rev-parse -q --verify "refs/tags/$$tag" >/dev/null; then \
+			printf 'Tag %s already exists\n' "$$tag" >&2; \
+			exit 1; \
+		fi; \
+		git tag "$$tag"; \
+		printf 'Created tag %s\n' "$$tag"; \
+		printf 'After pushing the release commit, push the tag with: git push origin %s\n' "$$tag"
 
 aur:
 	@if [ -z "$(VERSION)" ]; then \

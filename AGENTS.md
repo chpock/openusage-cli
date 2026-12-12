@@ -83,9 +83,11 @@
 
 ## Commit and release conventions
 - Use Conventional Commits (`feat|fix|chore|docs|refactor|test|build|ci|perf`).
-- Subject format should stay `type(scope): summary` (scope optional) so release classification remains predictable.
+- Use `type(scope): summary` (scope optional) for commit subjects.
 - Keep commit messages multi-line: subject first, then body with what/why.
-- Release notes workflow classifies commits by Conventional Commit prefixes (`.github/workflows/release.yml`); wrong prefixes go to `Other`.
+- **Changelog:** Before finishing a user-visible change, add or update one entry in `CHANGELOG.md` under `Unreleased`.
+  Describe the effect for users and any required upgrade action; omit internal-only changes.
+- **Release:** Before preparing a tag, follow [the release procedure](docs/development.md#release-versioning).
 - Releases run from tags matching `v*.*.*` and CI rewrites `Cargo.toml` version from tag during packaging.
 - Packaging publishes `.deb` and `.rpm` artifacts for amd64/arm64.
 

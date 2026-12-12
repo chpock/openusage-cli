@@ -98,8 +98,9 @@ This builds for Docker's selected platform; other architectures require a workin
 native builder or emulation and separate validation. A Debian 13 build/install
 check is not a test of older Debian/Ubuntu releases or every optional provider
 helper. Image tags and apt repositories can change, so this is a repeatable build
-procedure, not a claim of byte-identical builds. The existing Ubuntu-based release
-workflow and the direct `make deb`/`make rpm` commands remain unchanged.
+procedure, not a claim of byte-identical builds.
+The Ubuntu-based release workflow still builds its own packages, independently of `make deb-docker`.
+You can also build packages directly with `make deb` and `make rpm`.
 
 ## Release versioning
 
@@ -107,9 +108,27 @@ workflow and the direct `make deb`/`make rpm` commands remain unchanged.
 - Release version comes from Git tag `vX.Y.Z`
 - CI injects tag version during packaging and exports `OPENUSAGE_BUILD_VERSION`
 
-Create a release tag:
+### Prepare release notes
 
-```bash
-make release-tag VERSION=0.2.0
-git push origin v0.2.0
-```
+Record user-visible changes in [`CHANGELOG.md`](../CHANGELOG.md) under `## Unreleased`.
+Include changes to CLI and API behavior, configuration, provider support, and installation.
+Write for users, not as a list of commits. State any action needed before upgrading.
+
+1. Move the entries from `## Unreleased` into a new `## vX.Y.Z` section immediately below it.
+   Use the exact tag as the heading and use `###` or deeper for subsections.
+   Outside fenced code blocks and HTML comments, reserve lines starting with `## ` for top-level changelog sections.
+   Use absolute URLs for links in release entries so they work on the GitHub release page.
+   If a release has no user-visible changes, write `No user-visible changes.` in that version's section.
+2. Commit the changelog and push the release commit to the branch.
+3. Preview the notes from the committed changelog, then create and push the tag:
+
+   ```bash
+   make changelog-check VERSION=0.2.0
+   make release-tag VERSION=0.2.0
+   git push origin v0.2.0
+   ```
+
+An uncommitted draft cannot satisfy the tag check.
+CI reads the matching section from the tagged commit and appends SHA256 checksums of the packages.
+A missing, empty, or duplicate version section stops the release before package builds.
+Close HTML comments and fenced code blocks in release notes so they do not hide the checksum section.
