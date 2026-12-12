@@ -27,7 +27,7 @@ quota data; it does not import those applications' settings.
 | Credential source | Supported usage providers |
 | --- | --- |
 | OpenCode | Claude, Codex, GitHub Copilot, OpenRouter |
-| Pi | Claude, Codex, GitHub Copilot, OpenRouter |
+| Pi | Claude, Codex, GitHub Copilot, OpenRouter, OpenCode Go |
 | [Claustrum (optional)](docs/claustrum.md) | Claude, Codex, OpenRouter |
 
 OpenCode and Pi credentials are discovered automatically alongside each plugin's
@@ -38,6 +38,12 @@ Use `enabled_auth_sources` in `config.yaml` or `--enabled-auth-sources` to selec
 sources globally or per provider. See [authentication-source configuration](docs/configuration.md#authentication-sources)
 for defaults and selection examples, and [credential formats and limitations](docs/plugin-overrides.md#pi-credentials)
 for Pi's supported login types.
+
+**Upgrading from CrossUsage v1.6.1?**
+Check [retired provider IDs](docs/configuration.md#upgrading-to-crossusage-v170)
+before restarting the daemon.
+An `enabled_auth_sources` entry for `antigravity-cli` or `antigravity-ide`
+prevents startup with the new bundled plugins.
 
 ## Operating modes
 

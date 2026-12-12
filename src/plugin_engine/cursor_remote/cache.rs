@@ -9,6 +9,8 @@ struct CachedRange {
     since: String,
     until: String,
     fetched_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<UsageSource>,
     rows: Vec<Row>,
 }
 #[derive(Serialize, Deserialize)]
@@ -30,7 +32,7 @@ impl Backend {
         identity: &str,
         since: &str,
         until: &str,
-    ) -> Result<Option<Vec<Row>>> {
+    ) -> Result<Option<(Vec<Row>, Option<UsageSource>)>> {
         let path = self.cache_path(kind, identity, since, until, FilesystemOperation::Exists)?;
         let Some(cached) = read_json::<CachedRange>(&path)? else {
             return Ok(None);
@@ -50,7 +52,7 @@ impl Backend {
             return Ok(None);
         }
         render(Query::Stats, &cached.rows, since, until, "model")?;
-        Ok(Some(cached.rows))
+        Ok(Some((cached.rows, cached.source)))
     }
     pub(super) fn save_cache(
         &self,
@@ -59,6 +61,7 @@ impl Backend {
         since: &str,
         until: &str,
         rows: &[Row],
+        source: UsageSource,
     ) -> Result<()> {
         let path = self.cache_path(kind, identity, since, until, FilesystemOperation::Write)?;
         write_json(
@@ -69,6 +72,7 @@ impl Backend {
                 since: since.into(),
                 until: until.into(),
                 fetched_ms: Utc::now().timestamp_millis(),
+                source: Some(source),
                 rows: rows.to_vec(),
             },
         )

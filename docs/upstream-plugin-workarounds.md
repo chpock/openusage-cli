@@ -5,28 +5,33 @@ not all behavior implemented by our overrides. Its purpose is to let an updater
 prove that a native correction makes a particular workaround unnecessary and
 remove only that workaround without losing unrelated functionality.
 
-The verified defective snapshot for every entry below is **CrossUsage v1.6.1,
-commit `ba1ad530b2148ba4be738332cb102858e9bdcc55`**. See the
-[current vendor record](crossusage-upstream.md) and
-[update evidence](crossusage-updates/v1.6.1.md). This identifies a known-bad
-snapshot, not the first introducing commit or every affected release. No upstream
-issue, fixing commit or fixed release has been verified for these entries.
-Never infer a fix from a newer version number, release notes or a renamed function.
+CU-001 through CU-007 were reproduced on [CrossUsage v1.6.1](crossusage-updates/v1.6.1.md),
+commit `ba1ad530b2148ba4be738332cb102858e9bdcc55`.
+The [v1.7.0 recheck](crossusage-updates/v1.7.0.md) uses
+`6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef`, also the verified bad snapshot
+for CU-008 through CU-010.
+These are observed revisions, not claims about the first affected or fixed version.
+Never infer a fix from a version number, release notes or a renamed function.
 
-Vendored code stays unchanged. Local corrections live in `plugin-overrides/`;
-the shared host APIs retain their documented contracts.
+Vendored code stays unchanged.
+Corrections normally live in `plugin-overrides/`.
+The JetBrains local fallback correction accompanies the built-in source policy
+because that caller must work without an external override directory.
 
 ## Register
 
 | ID | Native defect | Local correction | Status / retirement scope |
 | --- | --- | --- | --- |
-| [CU-001](#cu-001-openrouter-usd-text) | OpenRouter formats USD amounts as cents. | `openrouter.js`: `creditsLines` and `appendSpend` wrappers. | Implemented, regression-tested and independently reviewed. Preserve the file's first-party OpenCode authentication support. |
+| [CU-001](#cu-001-openrouter-usd-text) | OpenRouter USD text: wrong units in v1.6.1, finite amounts can still overflow in v1.7.0. | `openrouter.js`: guard `formatUsd` only. | Narrowed. Preserve OpenCode, Pi and Claustrum routing. |
 | [CU-002](#cu-002-deepseek-balance-currency) | DeepSeek accepts a CNY balance but declares USD output. | `deepseek.js`: currency selection tracking and probe wrapper. | Implemented, regression-tested and independently reviewed. The file is currently correction-only. |
 | [CU-003](#cu-003-codex-reset-detail-credentials) | Codex's optional reset-details request can use the pre-refresh token. | Three targeted wrappers inside `codex.js`. | Implemented, regression-tested and independently reviewed. Do **not** remove the whole Codex override. |
-| [CU-004](#cu-004-antigravity-cli-refresh-destination) | Antigravity CLI can read one keychain selector and refresh into another. | Caller-local `wrapProbe` correction in `antigravity-cli.js`. | Implemented, regression-tested and independently reviewed. The file is currently correction-only. |
+| [CU-004](#cu-004-antigravity-cli-refresh-destination) | The old Antigravity CLI plugin could refresh into the wrong keychain entry. | Former `antigravity-cli.js` caller correction. | Retired with the caller in v1.7.0, not verified fixed. |
 | [CU-005](#cu-005-gemini-apps-cookie-profile-selection) | The browser reader can prefer more optional cookies over a valid Gemini session. | `gemini-apps.js`: `readChromeCookies` wrapper consuming separate `readProfiles` results. | Implemented, regression-tested and independently reviewed. The file is currently correction-only. |
-| [CU-006](#cu-006-claude-profile-recovery) | A transient profile failure is memoized for the same token. | `claude.js`: lexical `lookupLivePlan` replacement. | Implemented with real HTTP replay; preserve all authentication and timer corrections. |
+| [CU-006](#cu-006-claude-profile-recovery) | A profile failure was memoized in v1.6.1; v1.7.0 still retries a 429 too soon. | `claude.js`: lexical `lookupLivePlan` replacement. | Implemented with real HTTP replay; preserve all authentication and timer corrections. |
 | [CU-007](#cu-007-claude-duration-clocks-and-retry-after-anchor) | Wall-clock rollback extends duration throttles; request latency shortens Retry-After. | `claude.js`: two probe expression replacements plus the existing UTC credential-expiry wrapper. | Implemented with independent-clock and delayed-response replay; preserve profile/authentication corrections. |
+| [CU-008](#cu-008-jetbrains-local-fallback) | An unavailable local JetBrains source can mask the remaining quota. | Four expressions in the built-in `jetbrains_local.js` transform. | Keep separate from the mandatory cloud exclusion. |
+| [CU-009](#cu-009-cursor-spend-window) | Cursor includes up to 32 dates in Last 30 Days. | `cursor.js` and `cursor-nightly.js`: wrap `pushCursorDailyCostLines`. | Preserve the wider input to unrelated callers. |
+| [CU-010](#cu-010-openrouter-model-shares) | OpenRouter mixes cost and token shares and uses rounded costs as numerators. | `openrouter.js`: wrap `buildModelBreakdown`. | Independent of CU-001 and credential routing. |
 
 An implemented correction is not proof of compatibility for the entire provider
 or vendor update. Planned paths and checks are not completed validation.
@@ -86,12 +91,19 @@ usage `2.5` should produce balance `$7.5`, but native formatting produces `$0.08
 Daily usage `1.25` becomes `$0.01` instead of `$1.25`. The progress lines already
 carry USD major-unit values and must not be multiplied by 100.
 
-**Local scope:** [openrouter.js](../plugin-overrides/openrouter.js) wraps
-`creditsLines` with `patchCreditsLines` and `appendSpend` with `patchAppendSpend`.
-It converts only their text formatter inputs to cents, retaining native request,
-credential precedence, clamping, partial-response and error behavior. The
-large-number branch avoids overflowing during multiplication. It does not change
-the shared formatter or rescale progress values.
+**v1.7.0:** upstream now converts USD to cents itself in
+[`formatUsd`](https://github.com/barramee27/crossusage/blob/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef/plugins/openrouter/plugin.js#L105-L107).
+With only the old correction disabled, normal and partial amounts pass, but
+`1e308` still renders as `$Infinity` after multiplication by 100.
+The new `appendSpend` argument carries separate bring-your-own-key (BYOK) costs.
+Reusing its previous wrapper also misroutes the arguments.
+
+**Local scope:** [openrouter.js](../plugin-overrides/openrouter.js) intercepts
+only `formatUsd` for the monetary correction.
+When a finite nonnegative dollar amount would overflow in cents, format the
+amount directly; otherwise preserve native rounding and formatting.
+This covers balance, spend, BYOK and activity without intercepting the line
+builders or changing progress values, requests or the shared cents formatter.
 
 **Regression evidence:** [provider_metrics_override.rs](../tests/provider_metrics_override.rs):
 
@@ -101,6 +113,9 @@ the shared formatter or rescale progress values.
   config-key precedence, numeric strings, zero/negative clamping and partial data.
 - `openrouter_override_rounds_major_units_without_overflow` covers rounding and
   large finite amounts.
+- `openrouter_candidate_usd_output_needs_only_finite_overflow_correction` and
+  `openrouter_usd_correction_covers_activity_without_changing_native_formatting`
+  compare the corrected caller with the same override minus the `formatUsd` registration.
 - `provider_metric_overrides_preserve_native_failures` retains failure behavior.
   The harness also verifies no credential writes and the unchanged cents-based
   shared formatter and unrelated USD progress line.
@@ -108,15 +123,14 @@ the shared formatter or rescale progress values.
 Focused corrected-path command:
 
 ```sh
-cargo test --locked --test provider_metrics_override openrouter_override
+cargo test --locked --test provider_metrics_override openrouter_
 ```
 
-**Remove only when:** the candidate's native output represents those USD amounts
-correctly without these wrappers, including partial-data and large-number cases;
-progress values and shared formatter semantics remain correct. Disable both AST
-registrations for the native proof. Once proven, remove only those monetary
-wrappers and registrations, retaining the behavioral tests and the file's
-first-party OpenCode account discovery, credential routing and file subscription.
+**Remove only when:** disable only the `formatUsd` registration and verify
+native USD, BYOK, activity, partial data and large finite values, including
+unchanged progress amounts and the shared formatter.
+Remove only this wrapper and registration, retaining the behavioral tests,
+account discovery, credential routing, authorization reporting and subscriptions.
 A credits-endpoint authorization change alone does not resolve this units bug;
 do not request a management key merely to make the fixture succeed.
 
@@ -229,12 +243,18 @@ workaround. An upstream fix to CU-003 is not permission to delete `codex.js`.
 
 ### CU-004: Antigravity CLI refresh destination
 
-**Status:** active correction, independently reviewed and covered by integrated
-CI. The maintained implementation is
-[antigravity-cli.js](../plugin-overrides/antigravity-cli.js); its regressions are in
-[antigravity_cli_override.rs](../tests/antigravity_cli_override.rs).
-Synthetic caller fixtures do not establish live keyring interoperability or
-acceptance of the entire provider update.
+**Status:** retired by removal of the caller in v1.7.0.
+The released tree no longer contains `antigravity-cli` or `antigravity-ide`.
+The surviving [`antigravity` caller](https://github.com/barramee27/crossusage/blob/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef/plugins/antigravity/plugin.js#L1135-L1152)
+can read the keychain and retry after refresh but never writes that credential
+back to the keychain.
+Its derived local cache is a separate operation.
+This is not evidence of a native selector fix.
+
+The following correction and eight tests describe the **historical** v1.6.1
+caller at project commit `ade6c56f7de432cafa2711b6153a63d0ad885110`:
+[override](https://github.com/chpock/openusage-cli/blob/ade6c56f7de432cafa2711b6153a63d0ad885110/plugin-overrides/antigravity-cli.js)
+and [caller tests](https://github.com/chpock/openusage-cli/blob/ade6c56f7de432cafa2711b6153a63d0ad885110/tests/antigravity_cli_override.rs).
 
 **Known-bad evidence:** pinned
 [`readKeychainValue`](https://github.com/barramee27/crossusage/blob/ba1ad530b2148ba4be738332cb102858e9bdcc55/plugins/antigravity-cli/plugin.js#L53-L70),
@@ -289,20 +309,15 @@ Secret Service wire backend. The suite contains:
 
 The assertions include exact read/write selectors, OAuth fields, old/fresh request
 tokens, complete write payloads, successful Session metrics, entry identity and
-end-of-lifecycle write observations. SDK-only same-selector tests cannot replace
-this native caller sequence. The focused command is:
+this native caller sequence.
 
-```sh
-cargo test --locked --test antigravity_cli_override
-```
-
-**Remove only when:** the candidate native code itself retains the successful
-read destination and writes refreshed credentials to it, including fallback and
-retry cases; the above tests pass with only this correction disabled. If the
-resulting override remains correction-only, its whole file can then be removed.
-Retain generic SDK identity and no-Prompt/Unlock tests; they protect a separate
-contract. Record candidate-native evidence, independent removal review and
-integrated checks before retirement.
+**Retirement gate:** all eight old cases failed to load the retired manifest
+on v1.7.0; an override for that ID can no longer run.
+Remove the unused override and replace the caller-specific suite with checks
+for the merged provider, no wrong keychain writes and absence of both old IDs.
+Retain generic selector identity and no-Prompt/Unlock coverage.
+If a later caller restores refresh persistence, recheck explicit, fallback and
+retry destinations before considering this issue resolved.
 
 ### CU-005: Gemini Apps cookie-profile selection
 
@@ -387,6 +402,12 @@ transport or JSON result can therefore memoize null until the access token
 changes. Persistent sessions expose the failure across later successful usage
 requests; recreating a JavaScript context previously concealed it.
 
+**v1.7.0:** [native profile lookup](https://github.com/barramee27/crossusage/blob/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef/plugins/claude/plugin.js#L711-L740)
+now caches successful results rather than every attempt.
+With only this correction off, 20 of the 21 existing replay cases passed.
+The remaining case retried before the profile's own HTTP 429 deadline.
+A usage deadline is not a substitute for the profile deadline.
+
 **Local scope:** only the `lookupLivePlan` inline entry in
 [claude.js](../plugin-overrides/claude.js). Its replacement stays in the plugin's
 lexical scope and reuses native profile fetching and formatting. Successful
@@ -449,6 +470,78 @@ refresh ownership and other auth behavior. Preserve CU-006, first-party routes,
 selected preparation and subscriptions. The generic monotonic host API is a
 separate shared contract, not automatically removable with this correction.
 Record the verified-good revision, removal review and integration results.
+
+### CU-008: JetBrains local fallback
+
+**Known-bad evidence:** the [v1.7.0 local readers](https://github.com/barramee27/crossusage/blob/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef/plugins/jetbrains-ai-assistant/plugin.js#L305-L550)
+call `ctx.host.log.debug` in four exception handlers.
+Both SDK implementations expose `info`, `warn` and `error`, not `debug`.
+With valid quota XML, one failed IDE connection changed the native result
+from 72.5% to `Error: not a function`.
+
+**Local scope:** [jetbrains_local.js](../src/plugin_engine/script_patch/jetbrains_local.js)
+replaces only the failed diagnostic calls in `probeLiveIdeRpc`,
+`readJunieSessionIndexTimes`, `probeJunieSessions` and `extractLastLogQuotaState`
+with fixed messages that contain no path, token or exception text.
+The independent `probe` expression preventing cloud credential lookup is a
+[host policy](crossusage_differences.md#jetbrains-quota-sources), not CU-008.
+
+**Remove only when:** disable just the four diagnostic replacements.
+Exercise [the local fixtures](../tests/jetbrains_local.rs) with and without an
+external override: a responding IDE gives 25%, transport failure, redirect or
+unreadable local sources preserve 72.5% from XML, and local session and log
+sources still work without cloud access.
+Preserve the cloud exclusion, direct loopback transport and secret checks.
+
+### CU-009: Cursor spend window
+
+**Known-bad evidence:** the [v1.7.0 billing caller](https://github.com/barramee27/crossusage/blob/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef/plugins/cursor/plugin.js#L1623-L1728)
+requests data from 31 days ago through today, both inclusive.
+`pushCursorDailyCostLines` adds every row to `overallCost`.
+On 2026-12-10 the native caller included November 9 and 10 and reported
+`$900.00` instead of `$10.00` for November 11 through December 10.
+The Nightly entry shares this logic.
+
+**Local scope:** the only wrapper in [cursor.js](../plugin-overrides/cursor.js)
+and [cursor-nightly.js](../plugin-overrides/cursor-nightly.js) limits the rows
+seen by `pushCursorDailyCostLines` to the current local date and the previous 29.
+The native formatter still receives a nonempty input for an export containing
+only out-of-window rows so that it can show zero instead of omitting the metric.
+The separate [login binding](crossusage_differences.md#cursor-spend) is not part of CU-009.
+
+**Regression:** `cursor_last_30_days_cost_window_is_removable_and_preserves_source_framing`
+in [provider_update.rs](../tests/provider_update.rs) compares both versions of the
+caller with the same export, including the estimated and billed variants.
+
+**Removal gate:** with only the window correction disabled for each ID,
+verify Today, Yesterday and Last 30 Days against distinct costs on both sides
+of the boundaries, including repeated rows on the same date.
+Preserve the calendar window across month boundaries, the longer export and
+transcript ranges, month-to-date values and the difference between estimated
+and billed spend.
+Changing the source label or returning fewer rows from a shared reader does
+not establish a native fix.
+
+### CU-010: OpenRouter model shares
+
+**Known-bad evidence:** [v1.7.0 `buildModelBreakdown`](https://github.com/barramee27/crossusage/blob/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef/plugins/openrouter/plugin.js#L342-L374)
+uses model spend rounded to four decimals against unrounded total spend.
+When that rounded amount is zero or absent it instead divides model tokens by total tokens.
+For a management key with $0.00006 on one model and 90% of tokens on a free model,
+Yesterday reports 166.7% and 90% instead of 100% and 0%.
+
+**Local scope:** `patchBuildModelBreakdown` in [openrouter.js](../plugin-overrides/openrouter.js)
+changes only `percent` for Yesterday and Prior 30 Days.
+Use raw spend for all models if total spend is positive, or token shares for all models otherwise.
+Round percentages to one decimal and retain the native row selection, order, cost rounding and BYOK display.
+
+**Regression and removal gate:** run `openrouter_activity_shares_use_one_unrounded_basis_for_the_entire_window`
+in [provider_metrics_override.rs](../tests/provider_metrics_override.rs)
+with only the `buildModelBreakdown` registration disabled.
+Require correct mixed, sub-cent and free-only shares for both time windows,
+including nonzero contributions from amounts that display as zero.
+Remove only this wrapper and registration after the native check passes.
+Preserve the regression, CU-001, credential routing and management-only requests.
 
 ## What is not an upstream plugin workaround
 

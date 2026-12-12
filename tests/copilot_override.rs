@@ -410,6 +410,92 @@ fn copilot_override_native_default_source() {
 }
 
 #[test]
+fn copilot_native_enterprise_host_routes_usage_and_org_billing() {
+    let (result, obs) = run_copilot_probe(
+        r#"
+        __test_state.env.GH_HOST = "https://acme.ghe.com/account";
+        __test_state.keychain["OpenUsage-copilot"] = JSON.stringify({token: "native-enterprise-token", domain: "acme.ghe.com"});
+        __test_state.responses.usage.push(
+          {status: 200, bodyText: JSON.stringify({token_based_billing: true, quota_snapshots: {premium_interactions: {unlimited: true}}})},
+          {status: 200, bodyText: JSON.stringify([{login: "acme-team"}])},
+          {status: 200, bodyText: JSON.stringify({usageItems: [{product: "copilot", unitType: "ai-credits", grossQuantity: 12, netAmount: 1.25}]})}
+        );
+        "#,
+    );
+    let obs = obs.expect("request observations");
+    let requests = obs["requests"].as_array().expect("requests");
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request["url"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "https://api.acme.ghe.com/copilot_internal/user",
+            "https://api.acme.ghe.com/user/orgs?per_page=100",
+            "https://api.acme.ghe.com/orgs/acme-team/settings/billing/usage/summary",
+        ],
+        "outputs: {:?}; observations: {:?}",
+        result.outputs,
+        obs
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| request["authorization"] == "token native-enterprise-token")
+    );
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(result.outputs[0].account.id, "default");
+    assert_eq!(result.outputs[0].account.origin, "native");
+    assert!(obs["instances"].as_array().unwrap().iter().any(|instance| {
+        instance["stage"] == "AccountProbe"
+            && instance["value"]["envReads"] == serde_json::json!(["GH_HOST"])
+    }));
+    assert!(result.outputs[0].lines.iter().any(|line| matches!(
+        line,
+        MetricLine::Text { label, value, .. } if label == "Org Credits" && value == "12 credits"
+    )));
+    assert!(result.outputs[0].lines.iter().any(|line| matches!(
+        line,
+        MetricLine::Text { label, value, .. } if label == "Org Spend" && value == "$1.25"
+    )));
+    assert_eq!(obs["writes"], serde_json::json!([]));
+}
+
+#[test]
+fn copilot_non_native_accounts_ignore_native_enterprise_host() {
+    let (result, obs) = run_copilot_probe_with_sources(
+        r#"
+        __test_state.env.GH_HOST = "acme.ghe.com";
+        __test_state.keychain["OpenUsage-copilot"] = JSON.stringify({token: "native-token"});
+        __test_state.files["~/.local/share/opencode/auth.json"] = JSON.stringify({"github-copilot": {access: "opencode-token"}});
+        __test_state.responses.usage.push({status: 200, bodyText: JSON.stringify(__test_state.successUsage)});
+        "#,
+        &[AuthSource::Opencode],
+    );
+    let obs = obs.expect("request observations");
+    assert_eq!(result.outputs.len(), 1);
+    assert_eq!(result.outputs[0].account.origin, "opencode");
+    assert_eq!(obs["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        obs["requests"][0]["url"],
+        "https://api.github.com/copilot_internal/user"
+    );
+    assert_eq!(obs["requests"][0]["authorization"], "token opencode-token");
+    let account_reads: Vec<_> = obs["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|instance| instance["stage"] == "AccountProbe")
+        .flat_map(|instance| instance["value"]["envReads"].as_array().unwrap().iter())
+        .collect();
+    assert!(
+        account_reads.is_empty(),
+        "non-native Copilot must not read GH_HOST"
+    );
+    assert_eq!(obs["writes"], serde_json::json!([]));
+}
+
+#[test]
 fn copilot_override_uses_opencode_fallback_auth_when_primary_auth_missing() {
     let (result, obs) = run_copilot_probe(
         r#"
@@ -1841,6 +1927,8 @@ const HARNESS_SCRIPT: &str = r#"
     logs: [],
     subscriptions: [],
     readErrors: {},
+    env: {},
+    envReads: [],
     responses: {
       usage: []
     }
@@ -1880,6 +1968,14 @@ const HARNESS_SCRIPT: &str = r#"
       pluginDataDir: "~/.config/openusage/plugins/copilot"
     },
     host: {
+      env: {
+        get: function (name) {
+          __test_state.envReads.push(name);
+          return Object.prototype.hasOwnProperty.call(__test_state.env, name)
+            ? __test_state.env[name]
+            : null;
+        }
+      },
       fs: {
         exists: function (path) {
           return __fixture_call({op:"fileExists",path:path});
@@ -2046,6 +2142,7 @@ const ASSERTION_SCRIPT: &str = r#"
     writes: state.writes,
     privacy: state.privacy,
     logs: state.logs,
+    envReads: state.envReads,
     privateGlobals: ["ROUTE_REGISTRY", "OPENCODE_SOURCES", "COPILOT_PROVIDER_KEY",
       "isNonEmptyString", "isPlainObject", "logWarn", "parseJsonLoose", "parseCopilotCredential", "discoverAccounts", "sj"].filter(function (name) {
         return typeof globalThis[name] !== "undefined" || (0, eval)("typeof " + name) !== "undefined";

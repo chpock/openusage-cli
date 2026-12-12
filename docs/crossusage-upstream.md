@@ -3,14 +3,15 @@
 ## Source revision
 
 - Repository: <https://github.com/barramee27/crossusage.git>
-- Release: [`v1.6.1`](https://github.com/barramee27/crossusage/releases/tag/v1.6.1), published 2026-10-20
-- Commit: [`ba1ad530b2148ba4be738332cb102858e9bdcc55`](https://github.com/barramee27/crossusage/commit/ba1ad530b2148ba4be738332cb102858e9bdcc55)
-- Commit date: 2026-10-20
-- Commit subject: `Merge pull request #40 from barramee27/perf/optimize-build-and-size`
-- Annotated tag object: `e7e333392a7ed7f419f0564b60478152b58a0a92`
-- Previous snapshot: `bee03a908fe70f9e6f84b2f20b41115542c7c188` (SHA-only baseline)
-- Upstream `plugins/` Git tree: `4a5dcff619a474a2052b9c699fce42c6db7a821b`
-- Compatibility status: **approved scope implemented and synthetically validated; acceptance pending**; see [the update report](crossusage-updates/v1.6.1.md) for remaining live/build/package limits.
+- Release: [`v1.7.0`](https://github.com/barramee27/crossusage/releases/tag/v1.7.0), published 2026-12-09
+- Commit: [`6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef`](https://github.com/barramee27/crossusage/commit/6a8ece82b0091a3ed81e5ed38b3e7526e0dbbdef)
+- Commit date: 2026-12-09
+- Commit subject: `chore: bump version to 1.7.0`
+- Annotated tag object: `21656dcc2f0608fb1f0b284fa97a990e827d13a3`
+- Previous snapshot: `ba1ad530b2148ba4be738332cb102858e9bdcc55` ([v1.6.1](crossusage-updates/v1.6.1.md))
+- Upstream `plugins/` Git tree: `a26a09b84ac37ca8ceb20095549afef52d309097`
+- Compatibility status: **verified for the agreed Linux x86-64 CLI and daemon scope on controlled inputs**.
+  See the [update report](crossusage-updates/v1.7.0.md) for the unverified Cursor balance field and platform limits.
 
 CrossUsage is the source for future plugin updates. The snapshot is pinned to a
 commit, not a moving branch or a release tag that could later be moved.
@@ -30,7 +31,7 @@ commit, not a moving branch or a release tag that could later be moved.
 - `crates/crossusage-core/src/plugin_engine/runtime.rs`
 
 This is a selected payload, not a checkout of the entire desktop application.
-All 127 files are unmodified upstream copies: 119 plugin files covering 29
+All 118 files are unmodified upstream copies: 110 plugin files covering 27
 manifest IDs, plus eight documentation/license/reference files. Upstream
 documentation, license, and historical project names are preserved verbatim.
 The vendored Rust files are compatibility references; the application builds

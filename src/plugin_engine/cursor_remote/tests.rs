@@ -1,3 +1,5 @@
+mod selected_login;
+
 use super::*;
 use crate::hermetic;
 use crate::plugin_engine::{manifest, runtime};
@@ -188,6 +190,98 @@ fn request(backend: Backend, plugin: &str, method: &str, options: Value) -> Valu
         serde_json::from_str(&raw).unwrap()
     })
 }
+fn event_body(input: u64) -> String {
+    let timestamp = Local
+        .with_ymd_and_hms(2026, 1, 2, 12, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    json!({"totalUsageEventsCount":1,"usageEventsDisplay":[
+        {"timestamp":timestamp,"model":"gpt-fixture","tokenUsage":{"inputTokens":input,"outputTokens":2}}
+    ]})
+    .to_string()
+}
+
+#[test]
+fn events_source_scopes_native_account_cache_and_warm_reads() {
+    let Some(paths) = hermetic::enter(
+        "plugin_engine::cursor_remote::tests::events_source_scopes_native_account_cache_and_warm_reads",
+    ) else {
+        return;
+    };
+    let db = paths
+        .root
+        .join(".config/Cursor/User/globalStorage/state.vscdb");
+    let first_token = token("auth|selected-one", 4102444800);
+    let second_token = token("auth|selected-two", 4102444800);
+    database(&db, &first_token);
+    let (url, server) = peer(vec![(200, event_body(10)), (200, event_body(20))]);
+    let backend = fixture(&paths, &url);
+    let options = json!({"since":"20260102","until":"20260102"});
+    let cold = request(backend.clone(), "cursor", "queryDaily", options.clone());
+    let warm = request(backend.clone(), "cursor", "queryDaily", options.clone());
+    database(&db, &second_token);
+    let changed = request(backend, "cursor", "queryDaily", options);
+    let requests = server.join().unwrap();
+
+    assert_eq!(cold["data"]["source"], "events", "{cold}");
+    assert_eq!(warm, cold, "a completed account/day is served warm");
+    assert_eq!(cold["data"]["daily"][0]["inputTokens"], 10);
+    assert_eq!(changed["data"]["source"], "events", "{changed}");
+    assert_eq!(changed["data"]["daily"][0]["inputTokens"], 20);
+    assert_eq!(
+        requests.len(),
+        2,
+        "one cold event read per selected account"
+    );
+    assert!(requests[0].contains(&first_token));
+    assert!(requests[1].contains(&second_token));
+}
+
+#[test]
+fn csv_source_and_cost_survive_a_warm_range_cache() {
+    let Some(paths) = hermetic::enter(
+        "plugin_engine::cursor_remote::tests::csv_source_and_cost_survive_a_warm_range_cache",
+    ) else {
+        return;
+    };
+    let db = paths
+        .root
+        .join(".config/Cursor/User/globalStorage/state.vscdb");
+    database(&db, &token("auth|csv-selected", 4102444800));
+    let (url, server) = peer(vec![
+        (503, String::new()),
+        (200, CSV.into()),
+        (503, String::new()),
+    ]);
+    let backend = fixture(&paths, &url);
+    let options = json!({"since":"20260102","until":"20260102"});
+    let cold = request(backend.clone(), "cursor", "queryDaily", options.clone());
+    let warm = request(backend, "cursor", "queryDaily", options);
+    let requests = server.join().unwrap();
+
+    for result in [&cold, &warm] {
+        assert_eq!(result["data"]["source"], "csv", "{result}");
+        assert_eq!(result["data"]["daily"][0]["costUsd"], 2.0);
+    }
+    assert_eq!(cold["data"]["daily"], warm["data"]["daily"]);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.starts_with("POST /events "))
+            .count(),
+        2,
+        "events are retried on the cold and warm CSV paths"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.starts_with("GET /export?"))
+            .count(),
+        1,
+        "the CSV payload is fetched only on the cold path"
+    );
+}
+
 #[test]
 fn sdk_csv_cache_is_bound_to_db_install_and_login() {
     let Some(paths) = hermetic::enter(
@@ -441,7 +535,7 @@ fn refresh_writes_only_selected_database_and_reuses_cache() {
             "queryDaily",
             options
         ),
-        json!({"status":"ok","data":{"daily":[]}})
+        json!({"status":"ok","data":{"daily":[],"source":"events"}})
     );
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 2);
@@ -451,6 +545,59 @@ fn refresh_writes_only_selected_database_and_reuses_cache() {
         json!({"grant_type":"refresh_token","client_id":"KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB","refresh_token":"synthetic-refresh-secret"})
     );
     assert!(requests[1].contains(&fresh));
+}
+
+#[test]
+fn encrypted_sqlite_access_or_refresh_tokens_are_never_sent_or_refreshed() {
+    let Some(paths) = hermetic::enter(
+        "plugin_engine::cursor_remote::tests::encrypted_sqlite_access_or_refresh_tokens_are_never_sent_or_refreshed",
+    ) else {
+        return;
+    };
+    for plugin in ["cursor", "cursor-nightly"] {
+        let app = if plugin == "cursor" {
+            "Cursor"
+        } else {
+            "Cursor Nightly"
+        };
+        let db = paths
+            .root
+            .join(format!(".config/{app}/User/globalStorage/state.vscdb"));
+        for (access, refresh) in [
+            (
+                "cursor-safe-storage:v1:encrypted-access",
+                "plain-refresh-token",
+            ),
+            (
+                "e30.invalid-expired-access-token",
+                "cursor-safe-storage:v1:encrypted-refresh",
+            ),
+        ] {
+            database(&db, access);
+            add_refresh(&db, refresh);
+            let before = read_auth(&db).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let result = request(
+                fixture(&paths, &url),
+                plugin,
+                "queryStats",
+                json!({"since":"20260102","until":"20260102"}),
+            );
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock,
+                "{plugin} sent a request for encrypted auth"
+            );
+            assert_eq!(
+                result["message"],
+                "Cursor auth is encrypted at rest; use Cursor app or agent login",
+                "{plugin}: {result}"
+            );
+            assert_eq!(read_auth(&db).unwrap(), before);
+        }
+    }
 }
 
 #[test]
@@ -474,6 +621,7 @@ fn corrupt_cache_and_cross_source_cache_are_explicit_errors() {
             "20260102",
             "20260102",
             &parse_usage_csv(CSV, "20260102", "20260102").unwrap(),
+            UsageSource::Csv,
         )
         .unwrap();
     let path = backend
@@ -518,6 +666,40 @@ fn corrupt_cache_and_cross_source_cache_are_explicit_errors() {
 }
 
 #[test]
+fn legacy_mtd_cache_does_not_invent_a_usage_source() {
+    let Some(paths) = hermetic::enter(
+        "plugin_engine::cursor_remote::tests::legacy_mtd_cache_does_not_invent_a_usage_source",
+    ) else {
+        return;
+    };
+    let db = paths
+        .root
+        .join(".config/Cursor/User/globalStorage/state.vscdb");
+    database(&db, &token("auth|legacy", 4102444800));
+    let backend = fixture(&paths, "http://127.0.0.1:1");
+    let identity = backend
+        .identity("cursor", &db, &read_auth(&db).unwrap())
+        .unwrap();
+    let today = Local::now().date_naive();
+    let since = today.with_day(1).unwrap().format("%Y%m%d").to_string();
+    let until = today.format("%Y%m%d").to_string();
+    backend
+        .save_cache("mtd", &identity, &since, &until, &[], UsageSource::Events)
+        .unwrap();
+    let path = backend
+        .cache_path("mtd", &identity, &since, &until, FilesystemOperation::Write)
+        .unwrap();
+    let mut legacy: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("source");
+    std::fs::write(&path, legacy.to_string()).unwrap();
+
+    let result = request(backend, "cursor", "queryMtd", json!({}));
+
+    assert_eq!(result["status"], "ok", "{result}");
+    assert!(result["data"].get("source").is_none(), "{result}");
+}
+
+#[test]
 fn cache_expiry_and_custom_db_path_are_resolved_before_lookup() {
     let Some(paths) = hermetic::enter(
         "plugin_engine::cursor_remote::tests::cache_expiry_and_custom_db_path_are_resolved_before_lookup",
@@ -533,7 +715,14 @@ fn cache_expiry_and_custom_db_path_are_resolved_before_lookup() {
         .identity("cursor", &db, &read_auth(&db).unwrap())
         .unwrap();
     backend
-        .save_cache("csv", &identity, "20260102", "20260102", &[])
+        .save_cache(
+            "csv",
+            &identity,
+            "20260102",
+            "20260102",
+            &[],
+            UsageSource::Csv,
+        )
         .unwrap();
     let path = backend
         .cache_path(
@@ -659,7 +848,10 @@ fn invalid_access_with_refresh_can_recover_without_cross_source_cache() {
         "queryDaily",
         json!({"since":"20260102","until":"20260102"}),
     );
-    assert_eq!(result, json!({"status":"ok","data":{"daily":[]}}));
+    assert_eq!(
+        result,
+        json!({"status":"ok","data":{"daily":[],"source":"events"}})
+    );
     assert_eq!(server.join().unwrap().len(), 2);
 }
 
@@ -755,7 +947,7 @@ fn proxy_is_reused_and_loopback_is_bypassed() {
     backend.cache_dir = paths.app_data.join("other-cache");
     assert_eq!(
         request(backend, "cursor", "queryDaily", options),
-        json!({"status":"ok","data":{"daily":[]}})
+        json!({"status":"ok","data":{"daily":[],"source":"events"}})
     );
     assert_eq!(server.join().unwrap().len(), 1);
 }
@@ -823,10 +1015,13 @@ fn native_cursor_and_nightly_consumers_attach_real_export_metrics() {
     ) else {
         return;
     };
-    let today = Local::now().date_naive().format("%Y-%m-%d").to_string();
+    let today_date = Local::now().date_naive();
+    let today = today_date.format("%Y-%m-%d").to_string();
     let csv = CSV
         .replace("2026-01-02", &today)
         .replace("2026-01-01", "1999-01-01");
+    let daily_days = 32; // Native export includes both endpoints, independent of the display window.
+    let month_days = today_date.day() as usize;
     for plugin in ["cursor", "cursor-nightly"] {
         let app = if plugin == "cursor" {
             "Cursor"
@@ -840,7 +1035,9 @@ fn native_cursor_and_nightly_consumers_attach_real_export_metrics() {
                 .join(format!(".config/{app}/User/globalStorage/state.vscdb")),
             &access,
         );
-        let mut responses = vec![(503, String::new()); Local::now().day() as usize];
+        let mut responses = vec![(503, String::new()); daily_days];
+        responses.push((200, csv.clone()));
+        responses.extend(vec![(503, String::new()); month_days]);
         responses.push((200, csv.clone()));
         let (url, server) = peer(responses);
         let rt = rquickjs::Runtime::new().unwrap();
@@ -858,7 +1055,7 @@ fn native_cursor_and_nightly_consumers_attach_real_export_metrics() {
             "#).unwrap();
             let source=std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("vendor/crossusage/plugins/{plugin}/plugin.js"))).unwrap();ctx.eval::<(),_>(source).unwrap();
             let raw:String=ctx.eval("JSON.stringify(__openusage_plugin.probe(ctx))").unwrap();let result:Value=serde_json::from_str(&raw).unwrap();
-            let mtd=result["lines"].as_array().unwrap().iter().find(|l|l["label"]=="MTD usage").unwrap();assert_eq!(mtd["value"],"1.0K tokens in · 55 tokens out · $2.00");assert_eq!(mtd["subtitle"],"Estimated spend from Cursor usage export");
+            let mtd=result["lines"].as_array().unwrap().iter().find(|l|l["label"]=="MTD usage").unwrap();assert_eq!(mtd["value"],"1.0K tokens in · 55 tokens out · $2.00");assert_eq!(mtd["subtitle"],"On-demand usage billed by Cursor");
             assert_eq!(result["lines"][0]["used"],25);assert_eq!(result["plan"],"pro");
         });
         assert_eq!(
@@ -866,7 +1063,7 @@ fn native_cursor_and_nightly_consumers_attach_real_export_metrics() {
             1120
         );
         let requests = server.join().unwrap();
-        assert_eq!(requests.len(), Local::now().day() as usize + 1);
+        assert_eq!(requests.len(), daily_days + month_days + 2);
     }
 }
 
@@ -997,7 +1194,14 @@ fn cache_writes_are_private_and_do_not_follow_secret_symlinks() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let backend = fixture(&paths, "http://127.0.0.1:1");
     backend
-        .save_cache("csv", "source", "20260102", "20260102", &[])
+        .save_cache(
+            "csv",
+            "source",
+            "20260102",
+            "20260102",
+            &[],
+            UsageSource::Csv,
+        )
         .unwrap();
     assert_eq!(
         std::fs::metadata(&backend.cache_dir)
@@ -1018,7 +1222,14 @@ fn cache_writes_are_private_and_do_not_follow_secret_symlinks() {
         .unwrap();
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o644)).unwrap();
     backend
-        .save_cache("csv", "source", "20260102", "20260102", &[])
+        .save_cache(
+            "csv",
+            "source",
+            "20260102",
+            "20260102",
+            &[],
+            UsageSource::Csv,
+        )
         .unwrap();
     assert_eq!(
         std::fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
@@ -1030,7 +1241,14 @@ fn cache_writes_are_private_and_do_not_follow_secret_symlinks() {
     symlink(&sentinel, &cache).unwrap();
     assert!(
         backend
-            .save_cache("csv", "source", "20260102", "20260102", &[])
+            .save_cache(
+                "csv",
+                "source",
+                "20260102",
+                "20260102",
+                &[],
+                UsageSource::Csv
+            )
             .is_err()
     );
     assert_eq!(
@@ -1146,6 +1364,113 @@ fn stats_and_daily_refresh_recent_days_but_reuse_complete_older_days() {
     );
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 5);
     assert_eq!(server.join().unwrap().len(), 5);
+}
+
+#[test]
+fn failed_today_refresh_serves_last_estimate_without_renewing_the_month() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let Some(paths) = hermetic::enter(
+        "plugin_engine::cursor_remote::tests::failed_today_refresh_serves_last_estimate_without_renewing_the_month",
+    ) else {
+        return;
+    };
+    let now = Local::now();
+    let today = now.date_naive();
+    let access = token("auth|retry", 4102444800);
+    let cost = |input| {
+        (200, json!({"totalUsageEventsCount":1,"usageEventsDisplay":[{
+        "timestamp": now.timestamp_millis(), "model":"claude-sonnet-4-20250514", "tokenUsage":{"inputTokens":input}
+    }]}).to_string())
+    };
+    let empty = (
+        200,
+        json!({"totalUsageEventsCount":0,"usageEventsDisplay":[]}).to_string(),
+    );
+    // Yesterday is rechecked even when complete, except on the first of a month.
+    let mut replies = Vec::new();
+    for (daily, response) in [
+        (true, cost(1_000_000)),
+        (true, (503, String::new())),
+        (false, (503, String::new())),
+        (true, cost(2_000_000)),
+        (false, cost(2_000_000)),
+        (true, (503, String::new())),
+    ] {
+        replies.push(response);
+        if daily || today.day() > 1 {
+            replies.push(empty.clone());
+        }
+    }
+    // The peer must still be listening when the warm read finishes.
+    replies.push((200, "done".to_owned()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let (url, server) = peer_with(replies, move |_, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+    });
+    let backend = fixture(&paths, &url);
+    let identity = hash(&[b"selected", b"cursor", access.as_bytes()]);
+    let mut cache = backend.load_days(&identity).unwrap();
+    for offset in 1..=31 {
+        let day = today - chrono::Duration::days(offset);
+        cache.days.insert(
+            day.to_string(),
+            cache::CachedDay {
+                complete: true,
+                rows: vec![],
+            },
+        );
+    }
+    backend.save_days(&cache).unwrap();
+
+    let daily = json!({
+        "since": (today - chrono::Duration::days(31)).format("%Y%m%d").to_string(),
+        "until": today.format("%Y%m%d").to_string(),
+    })
+    .to_string();
+    let month_calls = if today.day() == 1 { 1 } else { 2 };
+    for (kind, dollars, expected_calls) in [
+        (Query::Daily, 3.0, 2),
+        (Query::Daily, 3.0, 2),
+        (Query::Mtd, 3.0, month_calls),
+        (Query::Daily, 6.0, 2),
+        (Query::Mtd, 6.0, month_calls),
+        (Query::Daily, 6.0, 2),
+        (Query::Mtd, 6.0, 0),
+    ] {
+        let before = calls.load(Ordering::SeqCst);
+        let is_daily = matches!(kind, Query::Daily);
+        let result = backend.query(
+            kind,
+            "cursor",
+            if is_daily { &daily } else { "{}" },
+            Some(&access),
+        );
+        let data = &result["data"];
+        assert_eq!(data["source"], "events", "{result}");
+        let amount = if is_daily { &data["daily"][0] } else { data };
+        assert_eq!(amount["costUsd"], dollars, "{result}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst) - before,
+            expected_calls,
+            "{result}"
+        );
+    }
+    let done = backend
+        .client(Duration::from_secs(2))
+        .unwrap()
+        .get(format!("{url}/end"))
+        .send()
+        .unwrap();
+    assert_eq!(done.text().unwrap(), "done");
+    let requests = server.join().unwrap();
+    let (last, exports) = requests.split_last().unwrap();
+    assert!(last.starts_with("GET /end "));
+    assert!(exports.iter().all(|r| r.starts_with("POST /events ")));
 }
 
 #[test]
@@ -1278,6 +1603,45 @@ fn budget_page(input: u64, total: u64) -> String {
         .unwrap()
         .timestamp_millis();
     json!({"totalUsageEventsCount":total,"usageEventsDisplay":[{"timestamp":timestamp,"model":"gpt-fixture","tokenUsage":{"inputTokens":input}}]}).to_string()
+}
+
+#[test]
+fn completed_event_days_persist_when_csv_fallback_fails() {
+    let Some(paths) = hermetic::enter(
+        "plugin_engine::cursor_remote::tests::completed_event_days_persist_when_csv_fallback_fails",
+    ) else {
+        return;
+    };
+    let db = paths
+        .root
+        .join(".config/Cursor/User/globalStorage/state.vscdb");
+    database(&db, &token("auth|fallback", 4102444800));
+    let (url, server) = peer(vec![
+        (200, event_body(7)),
+        (503, String::new()),
+        (503, String::new()),
+    ]);
+    let backend = fixture(&paths, &url);
+    let result = request(
+        backend.clone(),
+        "cursor",
+        "queryDaily",
+        json!({"since":"20260101","until":"20260102"}),
+    );
+    assert_eq!(result["status"], "error", "{result}");
+    let identity = backend
+        .identity("cursor", &db, &read_auth(&db).unwrap())
+        .unwrap();
+    let cache = backend.load_days(&identity).unwrap();
+    let completed_day = &cache.days["2026-01-02"];
+    assert!(completed_day.complete);
+    assert_eq!(completed_day.rows[0].input, 7);
+    assert!(!cache.days.contains_key("2026-01-01"));
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("POST /events "));
+    assert!(requests[1].starts_with("POST /events "));
+    assert!(requests[2].starts_with("GET /export?"));
 }
 
 #[test]

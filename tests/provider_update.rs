@@ -2,6 +2,7 @@
 mod hermetic;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{Datelike, TimeZone};
 use hermetic::HermeticPaths;
 use openusage_cli::plugin_engine::{manifest, runtime};
 use serde_json::{Value, json};
@@ -20,6 +21,18 @@ fn probe_with_readers(
     exchanges: Vec<Value>,
     readers: Option<Vec<Value>>,
 ) -> (Value, Value) {
+    probe_with_setup(paths, id, exchanges, readers, None, None, None)
+}
+
+fn probe_with_setup(
+    paths: &HermeticPaths,
+    id: &str,
+    exchanges: Vec<Value>,
+    readers: Option<Vec<Value>>,
+    cursor_export: Option<Value>,
+    override_source: Option<&str>,
+    fixed_now: Option<i64>,
+) -> (Value, Value) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut plugin = manifest::load_plugins_from_dir(&root.join("vendor/crossusage/plugins"))
         .into_iter()
@@ -31,8 +44,23 @@ fn probe_with_readers(
             var ctx = globalThis.__openusage_ctx;
             var exchanges = {exchanges}, path = {path};
             var readers = {readers};
-            var observed = {{requests: [], writes: [], violations: [], readers: []}};
+            var cursorExport = {cursor_export}, fixedNow = {fixed_now};
+            if (fixedNow !== null) {{
+                var RealDate = Date;
+                function FixedDate() {{
+                    var args = Array.prototype.slice.call(arguments);
+                    if (!(this instanceof FixedDate)) return new RealDate(fixedNow).toString();
+                    return args.length ? new RealDate(...args) : new RealDate(fixedNow);
+                }}
+                FixedDate.prototype = RealDate.prototype;
+                FixedDate.now = function () {{ return fixedNow; }};
+                FixedDate.parse = RealDate.parse;
+                FixedDate.UTC = RealDate.UTC;
+                globalThis.Date = FixedDate;
+            }}
+            var observed = {{requests: [], writes: [], violations: [], readers: [], fileReads: [], cursorCalls: []}};
             var write = ctx.host.fs.writeText;
+            var readText = ctx.host.fs.readText;
             function persist() {{ write(path, JSON.stringify(observed)); }}
             function canonical(value) {{
                 if (!value || typeof value !== 'object') return JSON.stringify(value);
@@ -64,12 +92,32 @@ fn probe_with_readers(
                     }});
                 }});
             }}
+            ctx.host.fs.readText = function (path) {{
+                observed.fileReads.push(path); persist();
+                return readText(path);
+            }};
             ctx.host.fs.writeText = function (path, text) {{
                 observed.writes.push({{path: path, text: text}}); persist();
                 return write(path, text);
             }};
+            if (cursorExport !== null) {{
+                var exports = ctx.host.cursorUsageExport || {{}};
+                ['queryMtd', 'queryDaily'].forEach(function (method) {{
+                    exports[method] = function (options) {{
+                        observed.cursorCalls.push({{method: method, options: options || {{}}}}); persist();
+                        return cursorExport[method];
+                    }};
+                }});
+                ctx.host.cursorUsageExport = exports;
+            }}
             ctx.host.http.request = function (request) {{
                 var index = observed.requests.length;
+                // Check the OAuth form without copying the bundled client secret into fixtures.
+                if (request.url === 'https://oauth2.googleapis.com/token' && typeof request.bodyText === 'string') {{
+                    request = Object.assign({{}}, request, {{
+                        bodyText: request.bodyText.replace(/&client_secret=[^&]+/, '&client_secret=[redacted]')
+                    }});
+                }}
                 observed.requests.push(request); persist();
                 var exchange = exchanges[index];
                 if (!exchange || canonical(request) !== canonical(exchange.request)) {{
@@ -77,6 +125,7 @@ fn probe_with_readers(
                     throw new Error('Unexpected fixture request');
                 }}
                 if (exchange.networkError) throw new Error('Synthetic transport failure');
+                if (exchange.nowIso) ctx.nowIso = exchange.nowIso;
                 return exchange.reply;
             }};
             persist();
@@ -84,10 +133,22 @@ fn probe_with_readers(
         "#,
         exchanges = json!(exchanges),
         readers = json!(readers),
+        cursor_export = json!(cursor_export),
+        fixed_now = json!(fixed_now),
         path = json!(observation.to_string_lossy()),
     );
     plugin.entry_script = harness + plugin.entry_script.as_str();
-    let result = runtime::run_probe_in_sandbox(&plugin, &paths.app_data, "test", None, &paths.root);
+    let override_path = paths.overrides.join(format!("{id}.js"));
+    let override_dir = if let Some(source) = override_source {
+        fs::create_dir_all(&paths.overrides).unwrap();
+        fs::write(&override_path, source).unwrap();
+        Some(paths.overrides.as_path())
+    } else {
+        let _ = fs::remove_file(&override_path);
+        None
+    };
+    let result =
+        runtime::run_probe_in_sandbox(&plugin, &paths.app_data, "test", override_dir, &paths.root);
     let observed: Value =
         serde_json::from_str(&fs::read_to_string(observation).unwrap_or_else(|error| {
             panic!(
@@ -137,6 +198,16 @@ fn write(paths: &HermeticPaths, relative: &str, text: &str) {
 fn env(name: &str, value: &str) {
     // Called only in the single-case hermetic child, never in the parent process.
     unsafe { std::env::set_var(name, value) };
+}
+
+fn write_copilot_native_auth(paths: &HermeticPaths, token: &str, domain: &str) {
+    let directory = paths.app_data.join("plugins_data/copilot");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(
+        directory.join("auth.json"),
+        json!({"token": token, "domain": domain}).to_string(),
+    )
+    .unwrap();
 }
 
 fn labels(output: &Value, expected: &[&str]) {
@@ -637,6 +708,20 @@ fn zai_token_credit_precedence_numeric_strings_resets_and_invalid_envelopes() {
         "zai-key",
         10000,
     );
+    let resets = request(
+        "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+        "zai-key",
+        10000,
+    );
+    let reset_data = json!({"success":true,"data":{
+        "fiveHourResets":[
+            {"recordId":101,"available":true,"expireTime":"2099-01-01 00:00:00","grantType":"MONTHLY"},
+            {"recordId":102,"available":true,"expireTime":"2099-02-01 00:00:00","grantType":"MONTHLY"}
+        ],
+        "weekResets":[
+            {"recordId":201,"available":true,"expireTime":"2099-01-07 00:00:00","grantType":"BONUS"}
+        ]
+    }});
     let (out, observed) = probe(
         &paths,
         "zai",
@@ -655,9 +740,13 @@ fn zai_token_credit_precedence_numeric_strings_resets_and_invalid_envelopes() {
             {"type":"CREDIT_LIMIT","unit":6,"percentage":"40"},
             {"type":"TIME_LIMIT","usage":"4000","currentValue":"1095","nextResetTime":1738368000000_u64}]}}),
             ),
+            exchange(resets.clone(), 200, reset_data.clone()),
         ],
     );
-    labels(&out, &["Session", "Weekly", "Web Searches"]);
+    labels(
+        &out,
+        &["Session", "Weekly", "Web Searches", "Rate Limit Resets"],
+    );
     metric(&out, "Session", 12.5, 100.0, json!({"kind":"percent"}));
     metric(&out, "Weekly", 40.0, 100.0, json!({"kind":"percent"}));
     metric(
@@ -673,6 +762,31 @@ fn zai_token_credit_precedence_numeric_strings_resets_and_invalid_envelopes() {
     );
     assert_eq!(line(&out, "Session")["periodDurationMs"], 18_000_000);
     assert_eq!(line(&out, "Weekly")["periodDurationMs"], 604_800_000);
+    let reset_line = line(&out, "Rate Limit Resets");
+    assert_eq!(reset_line["value"], "3 available");
+    assert_eq!(reset_line["subtitle"], "2 Session · 1 Weekly");
+    assert_eq!(
+        reset_line["resetCreditExpiries"],
+        json!([
+            "2098-12-31T16:00:00.000Z",
+            "2099-01-06T16:00:00.000Z",
+            "2099-01-31T16:00:00.000Z"
+        ])
+    );
+    assert_eq!(
+        reset_line["resetCreditItems"],
+        json!([
+            {"expiresAt":"2098-12-31T16:00:00.000Z", "kind":"session", "claimId":"101",
+             "resetType":"FIVE_HOUR", "grantType":"MONTHLY", "usable":true,
+             "confirmDetail":"Refills your session limit now. This can't be undone."},
+            {"expiresAt":"2099-01-06T16:00:00.000Z", "kind":"weekly", "claimId":"201",
+             "resetType":"WEEK", "grantType":"BONUS", "usable":true,
+             "confirmDetail":"Refills your weekly limit now. This can't be undone."},
+            {"expiresAt":"2099-01-31T16:00:00.000Z", "kind":"session", "claimId":"102",
+             "resetType":"FIVE_HOUR", "grantType":"MONTHLY", "usable":false,
+             "confirmDetail":"Refills your session limit now. This can't be undone."}
+        ])
+    );
     no_writes(&observed);
     for body in [
         json!({"data":[]}),
@@ -692,17 +806,44 @@ fn zai_token_credit_precedence_numeric_strings_resets_and_invalid_envelopes() {
         json!({"limits":[]}),
         json!({"limits":[{"type":"UNKNOWN","percentage":25}]}),
     ] {
-        let (out, _) = probe(
-            &paths,
-            "zai",
-            vec![
-                exchange(sub.clone(), 503, json!({})),
-                exchange(quota.clone(), 200, body),
-            ],
-        );
+        let needs_reset_request = body["limits"]
+            .as_array()
+            .is_some_and(|limits| !limits.is_empty());
+        let mut exchanges = vec![
+            exchange(sub.clone(), 503, json!({})),
+            exchange(quota.clone(), 200, body),
+        ];
+        if needs_reset_request {
+            exchanges.push(exchange(resets.clone(), 503, json!({})));
+        }
+        let (out, _) = probe(&paths, "zai", exchanges);
         labels(&out, &["Status"]);
         assert_eq!(line(&out, "Status")["text"], "No usage data");
     }
+    let (out, observed) = probe(
+        &paths,
+        "zai",
+        vec![
+            exchange(sub.clone(), 503, json!({})),
+            exchange(
+                quota.clone(),
+                200,
+                json!({"limits":[{"type":"TOKENS_LIMIT","unit":3,"percentage":"12.5"}]}),
+            ),
+            exchange(resets.clone(), 503, json!({})),
+        ],
+    );
+    labels(&out, &["Session"]);
+    metric(&out, "Session", 12.5, 100.0, json!({"kind":"percent"}));
+    assert!(
+        out["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|line| { line["label"] != "Rate Limit Resets" })
+    );
+    assert_eq!(observed["requests"].as_array().unwrap().len(), 3);
+
     let (out, _) = probe(
         &paths,
         "zai",
@@ -1104,7 +1245,7 @@ fn grok_file_refresh_billing_and_auxiliary_failure() {
         line(&out, "Weekly limit")["resetsAt"],
         "2099-06-01T00:00:00.000Z"
     );
-    assert_eq!(line(&out, "Pay as you go")["text"], "125 cap");
+    assert_eq!(line(&out, "Pay as you go")["text"], "$1.25 cap");
     assert_eq!(out["plan"], "SuperGrok Heavy");
     let stored: Value =
         serde_json::from_str(&fs::read_to_string(paths.root.join(auth)).unwrap()).unwrap();
@@ -1167,13 +1308,16 @@ fn ollama_real_cookie_precedence_stale_cookie_and_api_balance() {
     let (out, observed) = probe(
         &paths,
         "ollama",
-        vec![exchange(
-            req.clone(),
-            200,
-            json!({"plan":"pro",
-        "included":{"balance_usd":"15.6","allowance_usd":"20","period":{"from":"2026-07-01T00:00:00Z","until":"2026-08-01T00:00:00Z"}},
-        "purchased":{"balance_usd":12.5}}),
-        )],
+        vec![
+            exchange(
+                req.clone(),
+                200,
+                json!({"plan":"pro",
+                "included":{"balance_usd":"15.6","allowance_usd":"20","period":{"from":"2026-07-01T00:00:00Z","until":"2026-08-01T00:00:00Z"}},
+                "purchased":{"balance_usd":12.5}}),
+            ),
+            exchange(ollama_history_request(), 503, json!({})),
+        ],
     );
     labels(&out, &["Monthly", "Purchased Credits", "Source"]);
     metric(&out, "Monthly", 4.4, 20.0, json!({"kind":"dollars"}));
@@ -1183,6 +1327,99 @@ fn ollama_real_cookie_precedence_stale_cookie_and_api_balance() {
     no_writes(&observed);
     let (out, _) = probe(&paths, "ollama", vec![exchange(req, 401, json!({}))]);
     error(&out, "Ollama API key invalid. Check OLLAMA_API_KEY.");
+}
+
+fn ollama_history_request() -> Value {
+    request(
+        "https://ollama.com/api/usage?range=30d&group_by=model",
+        "ollama-key",
+        10000,
+    )
+}
+
+#[test]
+fn ollama_free_balance_and_daily_history_use_thirty_utc_dates() {
+    let Some(paths) = hermetic::enter("ollama_free_balance_and_daily_history_use_thirty_utc_dates")
+    else {
+        return;
+    };
+    env("OLLAMA_API_KEY", "ollama-key");
+    let balance = exchange(
+        request("https://ollama.com/api/balance", "ollama-key", 10000),
+        200,
+        json!({"included":{},"purchased":{"balance_usd":0}}),
+    );
+    let mut me = request("https://ollama.com/api/me", "ollama-key", 10000);
+    me["method"] = json!("POST");
+    let bucket = |day: u8, amount: u32| {
+        let totals =
+            json!({"request_count":amount,"usage_usd":amount,"input_tokens":90,"output_tokens":10});
+        let mut group = totals.clone();
+        group["model"] = json!("model-a");
+        let mut row = totals;
+        row["groups"] = json!([group]);
+        row["from"] = json!(format!("2026-12-{day:02}T00:00:00Z"));
+        row["until"] = json!(format!("2026-12-{day:02}T12:00:00Z"));
+        row
+    };
+    let history = |buckets: Value| {
+        let mut result = exchange(
+            ollama_history_request(),
+            200,
+            json!({"granularity":"day","buckets":buckets}),
+        );
+        result["nowIso"] = json!("2026-12-31T12:00:00Z");
+        result
+    };
+    let (out, observed) = probe(
+        &paths,
+        "ollama",
+        vec![
+            balance.clone(),
+            exchange(me.clone(), 200, json!({"Plan":"free"})),
+            history(json!([
+                bucket(1, 900),
+                bucket(2, 5),
+                bucket(30, 3),
+                bucket(31, 2)
+            ])),
+        ],
+    );
+    labels(
+        &out,
+        &[
+            "Purchased Credits",
+            "Today",
+            "Yesterday",
+            "Last 30 Days",
+            "Requests",
+            "Source",
+        ],
+    );
+    assert_eq!(out["plan"], "Free");
+    assert_eq!(line(&out, "Purchased Credits")["value"], "$0.00 remaining");
+    assert_eq!(line(&out, "Today")["value"], "$2.00 · 100 tokens");
+    assert_eq!(line(&out, "Yesterday")["value"], "$3.00 · 100 tokens");
+    assert_eq!(line(&out, "Last 30 Days")["value"], "$10.00 · 300 tokens");
+    assert_eq!(
+        line(&out, "Last 30 Days")["modelBreakdown"],
+        json!([{"model":"model-a","tokens":300,"costUsd":10.0,"percent":100.0}])
+    );
+    assert_eq!(line(&out, "Requests")["value"], "10 in 30 days");
+    no_writes(&observed);
+
+    let (out, observed) = probe(
+        &paths,
+        "ollama",
+        vec![
+            balance,
+            exchange(me, 500, json!({})),
+            history(json!([bucket(31, 2), bucket(31, 2)])),
+        ],
+    );
+    labels(&out, &["Purchased Credits", "Source"]);
+    assert!(out["plan"].is_null());
+    no_writes(&observed);
 }
 
 #[test]
@@ -1277,18 +1514,11 @@ fn opencode_go_file_key_official_api_metrics_and_auth_failure() {
         ".local/share/opencode/auth.json",
         r#"{"opencode-go":{"type":"api-key","key":" go-file "}}"#,
     );
-    let req = request("https://opencode.ai/zen/go/v1/usage", "go-file", 15000);
+    let req = request(GO_USAGE, "go-file", 15000);
     let (out, observed) = probe(
         &paths,
         "opencode-go",
-        vec![exchange(
-            req.clone(),
-            200,
-            json!({"usage":{
-        "rolling":{"percent":12.5,"resetsAt":"2099-03-06T17:00:00Z"},
-        "weekly":{"percent":40,"resetsAt":"2099-03-09T00:00:00Z"},
-        "monthly":{"percent":8,"resetsAt":"2099-04-01T00:00:00Z"}}}),
-        )],
+        vec![exchange(req.clone(), 200, go_usage_reply())],
     );
     labels(&out, &["Session", "Weekly", "Monthly"]);
     assert_eq!(out["plan"], "Go");
@@ -1329,6 +1559,325 @@ fn opencode_go_file_key_official_api_metrics_and_auth_failure() {
         );
         error(&out, message);
     }
+}
+
+#[test]
+fn copilot_enterprise_environment_routes_native_usage_and_org_billing() {
+    let Some(paths) =
+        hermetic::enter("copilot_enterprise_environment_routes_native_usage_and_org_billing")
+    else {
+        return;
+    };
+    write_copilot_native_auth(&paths, "native-copilot", "acme.ghe.com");
+    env("GH_HOST", "acme");
+
+    let host = "https://api.acme.ghe.com";
+    let token = "native-copilot";
+    let usage = json!({
+        "method":"GET",
+        "url":format!("{host}/copilot_internal/user"),
+        "headers":{
+            "Authorization":format!("token {token}"),
+            "Accept":"application/json",
+            "Editor-Version":"vscode/1.96.2",
+            "Editor-Plugin-Version":"copilot-chat/0.26.7",
+            "User-Agent":"GitHubCopilotChat/0.26.7",
+            "X-Github-Api-Version":"2025-04-01"
+        },
+        "timeoutMs":10000
+    });
+    let orgs = json!({
+        "method":"GET",
+        "url":format!("{host}/user/orgs?per_page=100"),
+        "headers":{
+            "Authorization":format!("token {token}"),
+            "Accept":"application/vnd.github+json",
+            "User-Agent":"OpenUsage",
+            "X-GitHub-Api-Version":"2022-11-28"
+        },
+        "timeoutMs":15000
+    });
+    let summary = json!({
+        "method":"GET",
+        "url":format!("{host}/orgs/acme-team/settings/billing/usage/summary"),
+        "headers":{
+            "Authorization":format!("token {token}"),
+            "Accept":"application/vnd.github+json",
+            "User-Agent":"OpenUsage",
+            "X-GitHub-Api-Version":"2022-11-28"
+        },
+        "timeoutMs":15000
+    });
+    let (out, observed) = probe(
+        &paths,
+        "copilot",
+        vec![
+            exchange(
+                usage,
+                200,
+                json!({"token_based_billing":true,"quota_snapshots":{"premium_interactions":{"unlimited":true}}}),
+            ),
+            exchange(orgs, 200, json!([{"login":"acme-team"}])),
+            exchange(
+                summary,
+                200,
+                json!({"usageItems":[
+                    {"product":"copilot","unitType":"ai-credits","grossQuantity":12,"netAmount":1.25},
+                    {"product":"other","unitType":"ai-credits","grossQuantity":99,"netAmount":99}
+                ]}),
+            ),
+        ],
+    );
+
+    labels(&out, &["Org Credits", "Org Spend"]);
+    assert_eq!(line(&out, "Org Credits")["value"], "12 credits");
+    assert_eq!(line(&out, "Org Spend")["value"], "$1.25");
+    no_writes(&observed);
+}
+
+#[test]
+fn copilot_rejects_non_enterprise_gh_host_without_network_requests() {
+    let Some(paths) =
+        hermetic::enter("copilot_rejects_non_enterprise_gh_host_without_network_requests")
+    else {
+        return;
+    };
+    write_copilot_native_auth(&paths, "native-copilot", "github.com");
+    env("GH_HOST", "enterprise.example.org");
+    let (out, observed) = probe(&paths, "copilot", vec![]);
+    error(
+        &out,
+        "OpenUsage works with GitHub Enterprise on GHE.com. Enter an address like octocorp.ghe.com.",
+    );
+    assert_eq!(observed["requests"], json!([]));
+    no_writes(&observed);
+}
+
+#[test]
+fn opencode_go_process_environment_key_uses_native_usage_api() {
+    let Some(paths) = hermetic::enter("opencode_go_process_environment_key_uses_native_usage_api")
+    else {
+        return;
+    };
+    env("OPENCODE_API_KEY", " go-env-key ");
+    let req = request(GO_USAGE, "go-env-key", 15000);
+    let (out, observed) = probe(
+        &paths,
+        "opencode-go",
+        vec![exchange(req, 200, go_usage_reply())],
+    );
+    labels(&out, &["Session", "Weekly", "Monthly"]);
+    assert_eq!(out["plan"], "Go");
+    no_writes(&observed);
+}
+
+const GO_USAGE: &str = "https://opencode.ai/zen/go/v1/usage";
+const GO_STATUS: &str = "https://opencode.ai/console/api/go/status";
+
+fn go_usage_reply() -> Value {
+    json!({"usage":{
+        "rolling":{"percent":12.5,"resetsAt":"2099-03-06T17:00:00Z"},
+        "weekly":{"percent":40,"resetsAt":"2099-03-09T00:00:00Z"},
+        "monthly":{"percent":8,"resetsAt":"2099-04-01T00:00:00Z"}
+    }})
+}
+
+fn go_oauth_requests(token: &str, org: &str) -> [Value; 2] {
+    let mut usage = request(GO_USAGE, token, 15000);
+    usage["headers"]["x-opencode-org-id"] = json!(org);
+    let mut status = request(GO_STATUS, token, 10000);
+    status["headers"]["x-org-id"] = json!(org);
+    [usage, status]
+}
+
+#[test]
+fn opencode_go_oauth_org_headers_and_plan_cache_ttl() {
+    use openusage_cli::config::AuthSource;
+    use openusage_cli::plugin_engine::executor::{
+        PluginExecutor, PluginExecutorConfig, SandboxExecutorOptions,
+    };
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    };
+
+    let Some(paths) = hermetic::enter("opencode_go_oauth_org_headers_and_plan_cache_ttl") else {
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let plugin = manifest::load_plugins_from_dir(&root.join("vendor/crossusage/plugins"))
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == "opencode-go")
+        .expect("load pinned OpenCode Go plugin");
+    let clock = Arc::new(AtomicI64::new(0));
+    let now = Arc::clone(&clock);
+    let observed = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let events = Arc::clone(&observed);
+    let setup = format!(
+        r#"(() => {{
+        const ctx = globalThis.__openusage_ctx;
+        Date.now = () => Date.parse(ctx.nowIso);
+        ctx.host.fs.writeText = path => record(JSON.stringify({{write:path}}));
+        ctx.host.http.request = request => {{
+            record(JSON.stringify(request));
+            const body = request.url === {usage} ? {meters} : {{product:
+                request.headers['x-org-id'] === 'org-a' ? 'go-teams' : 'go-plus'}};
+            return {{status:200, headers:{{}}, bodyText:JSON.stringify(body)}};
+        }};
+    }})();"#,
+        usage = json!(GO_USAGE),
+        meters = go_usage_reply()
+    );
+    let sandbox = SandboxExecutorOptions::new(&paths.root)
+        .with_now_ms(Arc::new(move || now.load(Ordering::SeqCst)))
+        .with_before_plugin(Arc::new(move |ctx| {
+            let events = Arc::clone(&events);
+            let record = rquickjs::Function::new(ctx.clone(), move |event: String| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::from_str(&event).unwrap());
+            })
+            .map_err(|e| e.to_string())?;
+            ctx.globals()
+                .set("record", record)
+                .map_err(|e| e.to_string())?;
+            ctx.eval::<(), _>(setup.as_str()).map_err(|e| e.to_string())
+        }));
+    let executor = PluginExecutor::spawn(
+        PluginExecutorConfig::new(&paths.app_data, "test")
+            .with_plugin_overrides_dir(Some(root.join("plugin-overrides")))
+            .with_sandbox(sandbox),
+    )
+    .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut expected = Vec::new();
+    for (minute, token, org, plan, fetch_plan) in [
+        (0, "first-token", "org-a", "Go Teams", true),
+        (30, "first-token", "org-a", "Go Teams", false),
+        (60, "first-token", "org-a", "Go Teams", true),
+        (61, "first-token", "org-b", "Go Plus", true),
+        (62, "second-token", "org-b", "Go Plus", true),
+    ] {
+        clock.store(1_000 + minute * 60_000, Ordering::SeqCst);
+        write(
+            &paths,
+            ".local/share/opencode/auth.json",
+            &json!({
+                "opencode":{"type":"oauth", "access":token, "orgId":org}
+            })
+            .to_string(),
+        );
+        let result = runtime
+            .block_on(executor.refresh(plugin.clone(), vec![AuthSource::Native]))
+            .unwrap();
+        let [usage, status] = go_oauth_requests(token, org);
+        expected.push(usage);
+        if fetch_plan {
+            expected.push(status);
+        }
+        assert_eq!(*observed.lock().unwrap(), expected, "minute {minute}");
+        assert_eq!(result.outputs.len(), 1, "{:?}", result.outputs);
+        let output = serde_json::to_value(&result.outputs[0]).unwrap();
+        assert_eq!(output["account"]["origin"], "native");
+        assert_eq!(output["plan"], plan);
+        assert_eq!(line(&output, "Session")["used"], 12.5);
+        assert!(result.subscriptions.iter().any(|subscription| {
+            subscription.path == paths.root.join(".pi/agent/auth.json")
+                && !subscription.existed_at_declaration
+        }));
+    }
+    runtime.block_on(executor.close()).unwrap();
+    assert_eq!(*observed.lock().unwrap(), expected);
+}
+
+#[test]
+fn opencode_go_migration_controls_legacy_fallback_but_not_the_environment() {
+    let Some(paths) =
+        hermetic::enter("opencode_go_migration_controls_legacy_fallback_but_not_the_environment")
+    else {
+        return;
+    };
+    env("OPENCODE_API_KEY", "env-key");
+    let auth = ".local/share/opencode/auth.json";
+    write(
+        &paths,
+        auth,
+        r#"{"opencode-go":{"type":"api-key","key":"file-key"}}"#,
+    );
+    let db = paths.root.join(".local/share/opencode/opencode.db");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE migration(id TEXT);
+        CREATE TABLE credential(id INTEGER, integration_id TEXT, active INTEGER, time_updated INTEGER, value TEXT);
+        INSERT INTO credential VALUES (1, 'opencode-go', 0, 99, '{\"key\":\"inactive\"}');").unwrap();
+    let check = |exchanges, plan: &str, legacy| {
+        let readers = [
+            "SELECT 1 AS present FROM migration WHERE id = '20260805200742_import_legacy_credentials' LIMIT 1",
+            "SELECT json_extract(value,'$.key') AS key, json_extract(value,'$.access') AS access, \
+             COALESCE(json_extract(value,'$.orgId'), json_extract(value,'$.org_id')) AS orgId \
+             FROM credential WHERE integration_id IN ('opencode-go', 'opencode') AND (active IS NULL OR active = 1) \
+             ORDER BY CASE WHEN integration_id = 'opencode-go' THEN 0 ELSE 1 END, active DESC, time_updated DESC, id DESC LIMIT 1",
+        ]
+        .into_iter()
+        .map(|sql| {
+            reader(
+                "sqlite.query",
+                json!(["~/.local/share/opencode/opencode.db",sql]),
+                json!(sqlite_rows(&db, sql).to_string()),
+            )
+        })
+        .collect();
+        let (out, observed) = probe_with_setup(
+            &paths,
+            "opencode-go",
+            exchanges,
+            Some(readers),
+            None,
+            Some(include_str!("../plugin-overrides/opencode-go.js")),
+            None,
+        );
+        assert_eq!(out["plan"], plan);
+        assert_eq!(line(&out, "Session")["used"], 12.5);
+        assert_eq!(
+            observed["fileReads"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(format!("~/{auth}"))),
+            legacy
+        );
+        no_writes(&observed);
+    };
+    let api_key = |key| {
+        vec![exchange(
+            request(GO_USAGE, key, 15000),
+            200,
+            go_usage_reply(),
+        )]
+    };
+    check(api_key("file-key"), "Go", true);
+    conn.execute_batch(
+        "INSERT INTO migration VALUES ('20260805200742_import_legacy_credentials');",
+    )
+    .unwrap();
+    check(api_key("env-key"), "Go", false);
+    conn.execute_batch(r#"INSERT INTO credential VALUES (2, 'opencode', 1, 10, '{"access":"console", "org_id":"team"}');"#).unwrap();
+    let [usage, status] = go_oauth_requests("console", "team");
+    check(
+        vec![
+            exchange(usage, 200, go_usage_reply()),
+            exchange(status, 200, json!({"product":"go-plus"})),
+        ],
+        "Go Plus",
+        false,
+    );
+    conn.execute_batch(
+        r#"INSERT INTO credential VALUES (3, 'opencode-go', 1, 1, '{"key":"db-key"}');"#,
+    )
+    .unwrap();
+    check(api_key("db-key"), "Go", false);
 }
 
 #[test]
@@ -1400,7 +1949,7 @@ fn claude_request(token: &str, endpoint: &str) -> Value {
     req["headers"]["User-Agent"] = json!(if profile {
         "claude-code/2.1.69"
     } else {
-        "claude-cli/2.1.280 (external, cli)"
+        "claude-cli/2.1.294 (external, cli)"
     });
     if !profile {
         req["headers"]["Content-Type"] = json!("application/json");
@@ -1437,9 +1986,12 @@ fn claude_native_file_usage_profile_reset_metadata_and_auxiliary_failures() {
                     claude_request("claude-file", "usage?cedar_ember=1&skip_spend=1"),
                     if auxiliary_ok { 200 } else { 503 },
                     json!({"cedar_ember":{"eligible":true,"grants":[
-                    {"resets_left":2,"ends_at":"2099-02-01T00:00:00Z"},
-                    {"resets_left":1,"ends_at":"2099-01-01T00:00:00Z"},
-                    {"resets_left":7,"ends_at":"2000-01-01T00:00:00Z"}]}}),
+                    {"id":"grant-weekly","resets_left":2,"ends_at":"2099-02-01T00:00:00Z",
+                     "type":"weekly","clears":["seven_day"],"usable_now":true,"paused":false},
+                    {"id":"grant-session","resets_left":1,"ends_at":"2099-01-01T00:00:00Z",
+                     "type":"session","clears":["five_hour"],"usable_now":true,"paused":false},
+                    {"id":"expired-grant","resets_left":7,"ends_at":"2000-01-01T00:00:00Z",
+                     "type":"session","clears":["five_hour"],"usable_now":true,"paused":false}]}}),
                 ),
                 exchange(
                     claude_request("claude-file", "profile"),
@@ -1458,14 +2010,29 @@ fn claude_native_file_usage_profile_reset_metadata_and_auxiliary_failures() {
                     "Extra usage spent",
                 ],
             );
-            assert_eq!(out["plan"], "Max 5x");
-            assert_eq!(line(&out, "Rate Limit Resets")["value"], "3 available");
+            assert_eq!(out["plan"], "Max");
+            let resets = line(&out, "Rate Limit Resets");
+            assert_eq!(resets["value"], "3 available");
             assert_eq!(
-                line(&out, "Rate Limit Resets")["resetCreditExpiries"],
+                resets["resetCreditExpiries"],
                 json!([
                     "2099-01-01T00:00:00.000Z",
                     "2099-02-01T00:00:00.000Z",
                     "2099-02-01T00:00:00.000Z"
+                ])
+            );
+            assert_eq!(
+                resets["resetCreditItems"],
+                json!([
+                    {"expiresAt":"2099-02-01T00:00:00.000Z", "kind":"weekly",
+                     "claimId":"grant-weekly", "usable":true,
+                     "confirmDetail":"Refills your weekly limit now. This can't be undone."},
+                    {"expiresAt":"2099-02-01T00:00:00.000Z", "kind":"weekly",
+                     "claimId":"grant-weekly", "usable":true,
+                     "confirmDetail":"Refills your weekly limit now. This can't be undone."},
+                    {"expiresAt":"2099-01-01T00:00:00.000Z", "kind":"session",
+                     "claimId":"grant-session", "usable":true,
+                     "confirmDetail":"Refills your session limit now. This can't be undone."}
                 ])
             );
         } else {
@@ -1602,32 +2169,30 @@ fn reader(method: &str, args: Value, value: Value) -> Value {
     json!({"call":{"method":method,"args":args},"value":value})
 }
 
-fn ls_discovery(id: &str) -> Value {
+fn antigravity_ls_discovery(result: Value) -> Value {
     reader(
         "ls.discover",
-        json!([{"processName":"language_server",
-        "markers":if id == "antigravity" {vec!["antigravity","antigravity-ide"]} else {vec!["antigravity-ide"]},
+        json!([{"processName":"language_server", "markers":["antigravity","antigravity-ide"],
         "csrfFlag":"--csrf_token","portFlag":"--extension_server_port"}]),
-        json!({"pid":12345,"ports":[42001],"extensionPort":null,"csrf":format!("{id}-csrf")}),
+        result,
     )
 }
 
 fn ls_request(id: &str, method: &str, tls: bool) -> Value {
+    let os = match std::env::consts::OS {
+        "linux" | "windows" | "macos" => std::env::consts::OS,
+        _ => "macos",
+    };
     let body = if method == "GetUnleashData" {
         json!({"context":{"properties":{"devMode":"false","extensionVersion":"unknown",
-            "ide":id,"ideVersion":"unknown","os":if id == "antigravity" {"macos"} else {"linux"}}}})
+            "ide":id,"ideVersion":"unknown","os":os}}})
     } else {
         json!({"metadata":{"ideName":id,"extensionName":id,"ideVersion":"unknown","locale":"en"}})
     };
     // Wire JSON field order is part of the expected request body below.
     let body_text = if method == "GetUnleashData" {
         format!(
-            r#"{{"context":{{"properties":{{"devMode":"false","extensionVersion":"unknown","ide":"{id}","ideVersion":"unknown","os":"{}"}}}}}}"#,
-            if id == "antigravity" {
-                "macos"
-            } else {
-                "linux"
-            }
+            r#"{{"context":{{"properties":{{"devMode":"false","extensionVersion":"unknown","ide":"{id}","ideVersion":"unknown","os":"{os}"}}}}}}"#
         )
     } else {
         format!(
@@ -1680,21 +2245,23 @@ fn antigravity_controlled_ls_caller_summary_and_auxiliary_failure() {
                 "cascadeModelConfigData":{"clientModelConfigs":model_configs()}}}),
                 ),
             ],
-            Some(vec![ls_discovery("antigravity")]),
+            Some(vec![antigravity_ls_discovery(json!({
+                "pid":12345,"ports":[42001],"extensionPort":null,"csrf":"antigravity-csrf"
+            }))]),
         );
         assert_eq!(out["plan"], "Google AI Ultra");
         if summary_ok {
-            labels(&out, &["Session", "Weekly — Claude and GPT Models"]);
+            labels(&out, &["Session", "Claude & GPT Weekly"]);
             metric(&out, "Session", 25.0, 100.0, json!({"kind":"percent"}));
             metric(
                 &out,
-                "Weekly — Claude and GPT Models",
+                "Claude & GPT Weekly",
                 40.0,
                 100.0,
                 json!({"kind":"percent"}),
             );
             assert_eq!(
-                line(&out, "Weekly — Claude and GPT Models")["periodDurationMs"],
+                line(&out, "Claude & GPT Weekly")["periodDurationMs"],
                 604_800_000
             );
         } else {
@@ -1707,67 +2274,99 @@ fn antigravity_controlled_ls_caller_summary_and_auxiliary_failure() {
 }
 
 #[test]
-fn antigravity_ide_controlled_ls_caller_tls_and_method_fallback() {
+fn antigravity_keychain_refresh_retries_quota_and_only_writes_derived_cache() {
+    use sha2::{Digest, Sha256};
+
     let Some(paths) =
-        hermetic::enter("antigravity_ide_controlled_ls_caller_tls_and_method_fallback")
+        hermetic::enter("antigravity_keychain_refresh_retries_quota_and_only_writes_derived_cache")
     else {
         return;
     };
-    for user_status_ok in [true, false] {
-        let mut exchanges = vec![
-            json!({"request":ls_request("antigravity-ide","GetUnleashData",true),"networkError":true}),
-            exchange(
-                ls_request("antigravity-ide", "GetUnleashData", false),
-                400,
-                json!({}),
+    let cache = paths.app_data.join("plugins_data/antigravity/auth.json");
+    let now = 1_800_000_000_000_i64;
+    for source in ["explicit", "missing", "locked"] {
+        let credential = json!({"token":{
+            "access_token":format!("old-{source}"), "refresh_token":format!("refresh-{source}")
+        }})
+        .to_string();
+        let mut explicit = reader(
+            "keychain.readGenericPassword",
+            json!(["gemini", "antigravity"]),
+            Value::Null,
+        );
+        if source == "explicit" {
+            explicit["value"] = json!(credential);
+        } else if source == "locked" {
+            explicit["error"] = json!("synthetic locked entry");
+        }
+        let mut readers = vec![
+            antigravity_ls_discovery(Value::Null),
+            reader(
+                "ls.discover",
+                json!([{"processName":"agy","markers":[],"csrfFlag":"","portFlag":null}]),
+                Value::Null,
             ),
-            exchange(
-                ls_request("antigravity-ide", "GetUserStatus", false),
-                if user_status_ok { 200 } else { 503 },
-                json!({"userStatus":{"userTier":{"name":"IDE Ultra"},"cascadeModelConfigData":{"clientModelConfigs":model_configs()}}}),
-            ),
+            explicit,
         ];
-        if !user_status_ok {
-            exchanges.push(exchange(
-                ls_request("antigravity-ide", "GetCommandModelConfigs", false),
-                200,
-                json!({"clientModelConfigs":model_configs()}),
+        if source != "explicit" {
+            readers.push(reader(
+                "keychain.readGenericPassword",
+                json!(["gemini"]),
+                json!(credential),
             ));
         }
-        let (out, observed) = probe_with_readers(
+        let quota = |token: &str| {
+            json!({
+                "method":"POST", "url":"https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+                "headers":{"Authorization":format!("Bearer {token}-{source}"),"Accept":"application/json",
+                "Content-Type":"application/json","User-Agent":"antigravity/cli/1.5.0"}, "bodyText":"{}", "timeoutMs":15000
+            })
+        };
+        let refresh = json!({"method":"POST", "url":"https://oauth2.googleapis.com/token",
+            "headers":{"Content-Type":"application/x-www-form-urlencoded"}, "timeoutMs":15000,
+            "bodyText":format!("client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&client_secret=[redacted]&refresh_token=refresh-{source}&grant_type=refresh_token")});
+        let (out, observed) = probe_with_setup(
             &paths,
-            "antigravity-ide",
-            exchanges,
-            Some(vec![ls_discovery("antigravity-ide")]),
+            "antigravity",
+            vec![
+                exchange(quota("old"), 401, json!({})),
+                exchange(
+                    refresh,
+                    200,
+                    json!({"access_token":format!("fresh-{source}"), "expires_in":3600}),
+                ),
+                exchange(
+                    quota("fresh"),
+                    200,
+                    json!({"groups":[{"buckets":[{
+                        "bucketId":"gemini-5h", "remainingFraction":0.75,"resetTime":"2099-01-01T00:00:00Z"
+                    }]}]}),
+                ),
+            ],
+            Some(readers),
+            None,
+            None,
+            Some(now),
         );
-        labels(&out, &["Gemini Pro", "Claude"]);
-        metric(&out, "Gemini Pro", 35.0, 100.0, json!({"kind":"percent"}));
-        metric(&out, "Claude", 60.0, 100.0, json!({"kind":"percent"}));
-        assert_eq!(line(&out, "Gemini Pro")["resetsAt"], "2099-01-02T00:00:00Z");
+        labels(&out, &["Session"]);
+        metric(&out, "Session", 25.0, 100.0, json!({"kind":"percent"}));
+        assert_eq!(line(&out, "Session")["periodDurationMs"], 18_000_000);
+        // The strict reader list also rejects every keychain writer, even on caught errors.
+        let contents = fs::read_to_string(&cache).unwrap();
+        assert_eq!(observed["writes"], json!([{"path":cache,"text":contents}]));
+        let fingerprint = Sha256::digest(format!("refresh-{source}"));
         assert_eq!(
-            out["plan"],
-            if user_status_ok {
-                json!("IDE Ultra")
-            } else {
-                Value::Null
-            }
+            serde_json::from_str::<Value>(&contents).unwrap(),
+            json!({
+                "accessToken":format!("fresh-{source}"), "expiresAtMs":now + 3_600_000,
+                "credentialFingerprint":format!("{fingerprint:x}")
+            })
         );
-        no_writes(&observed);
+        fs::remove_file(&cache).unwrap();
     }
-    let (out, _) = probe_with_readers(
-        &paths,
-        "antigravity-ide",
-        vec![],
-        Some(vec![reader(
-            "ls.discover",
-            ls_discovery("antigravity-ide")["call"]["args"].clone(),
-            Value::Null,
-        )]),
-    );
-    error(&out, "Start Antigravity IDE and try again.");
 }
 
-fn sqlite_text_rows(db: &Path, sql: &str) -> Value {
+fn sqlite_rows(db: &Path, sql: &str) -> Value {
     let connection = rusqlite::Connection::open(db).unwrap();
     let mut statement = connection.prepare(sql).unwrap();
     let columns: Vec<String> = statement
@@ -1778,7 +2377,12 @@ fn sqlite_text_rows(db: &Path, sql: &str) -> Value {
         .query_map([], |row| {
             let mut value = serde_json::Map::new();
             for (i, name) in columns.iter().enumerate() {
-                value.insert(name.clone(), json!(row.get::<_, String>(i)?));
+                let field = match row.get_ref(i)? {
+                    rusqlite::types::ValueRef::Null => Value::Null,
+                    rusqlite::types::ValueRef::Integer(n) => json!(n),
+                    _ => json!(row.get::<_, String>(i)?),
+                };
+                value.insert(name.clone(), field);
             }
             Ok(Value::Object(value))
         })
@@ -1801,6 +2405,107 @@ fn cursor_connect(token: &str, method: &str) -> Value {
         "headers":{"Authorization":format!("Bearer {token}"),"Content-Type":"application/json",
             "Connect-Protocol-Version":"1","Accept":"application/json","User-Agent":"Cursor/1.0.0"},
         "bodyText":"{}","timeoutMs":10000})
+}
+
+fn cursor_stripe(token: &str, subject: &str) -> Value {
+    json!({"method":"GET","url":"https://cursor.com/api/auth/stripe","timeoutMs":10000,
+        "headers":{"Authorization":format!("Bearer {token}"),"Cookie":format!("WorkosCursorSessionToken={subject}%3A%3A{token}"),
+            "Accept":"application/json","Origin":"https://cursor.com","Referer":"https://cursor.com/dashboard",
+            "User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}})
+}
+
+fn cursor_success_exchanges(token: &str, subject: &str, auxiliary_ok: bool) -> Vec<Value> {
+    vec![
+        exchange(
+            cursor_connect(token, "GetCurrentPeriodUsage"),
+            200,
+            json!({"enabled":true,
+                "billingCycleStart":1735689600000_u64,"billingCycleEnd":1738368000000_u64,
+                "planUsage":{"limit":2000,"totalSpend":500,"autoPercentUsed":10,"apiPercentUsed":40},
+                "spendLimitUsage":{"individualLimit":1000,"individualRemaining":750}}),
+        ),
+        exchange(
+            cursor_connect(token, "GetPlanInfo"),
+            200,
+            json!({"planInfo":{"planName":"pro"}}),
+        ),
+        exchange(
+            cursor_connect(token, "GetCreditGrantsBalance"),
+            if auxiliary_ok { 200 } else { 503 },
+            json!({"hasCreditGrants":true,"totalCents":"1000","usedCents":"250"}),
+        ),
+        exchange(
+            cursor_stripe(token, subject),
+            if auxiliary_ok { 200 } else { 503 },
+            json!({"customerBalance":-500}),
+        ),
+        exchange(
+            cursor_connect(token, "GetSandUsageStatus"),
+            if auxiliary_ok { 200 } else { 503 },
+            json!({"usagePercent":"12.5","currentPeriodStart":"2099-01-01T00:00:00Z","nextResetTimestampUtc":"2099-01-08T00:00:00Z"}),
+        ),
+    ]
+}
+
+fn cursor_reader_fixtures(
+    db: &Path,
+    keychain_access: Option<&str>,
+    keychain_refresh: Option<&str>,
+) -> Vec<Value> {
+    let mut readers = Vec::new();
+    for key in [
+        "cursorAuth/accessToken",
+        "cursorAuth/refreshToken",
+        "cursorAuth/stripeMembershipType",
+    ] {
+        let sql = format!("SELECT value FROM ItemTable WHERE key = '{key}' LIMIT 1;");
+        let rows = sqlite_rows(db, &sql);
+        readers.push(reader(
+            "sqlite.query",
+            json!([db.to_string_lossy(), sql]),
+            json!(rows.to_string()),
+        ));
+    }
+    readers.push(reader(
+        "keychain.readGenericPassword",
+        json!(["cursor-access-token"]),
+        keychain_access.map_or(Value::Null, |value| json!(value)),
+    ));
+    readers.push(reader(
+        "keychain.readGenericPassword",
+        json!(["cursor-refresh-token"]),
+        keychain_refresh.map_or(Value::Null, |value| json!(value)),
+    ));
+    readers
+}
+
+fn cursor_write_auth_db(
+    paths: &HermeticPaths,
+    app: &str,
+    access: Option<&str>,
+    refresh: Option<&str>,
+    membership: Option<&str>,
+) -> std::path::PathBuf {
+    let path = paths
+        .root
+        .join(format!(".config/{app}/User/globalStorage/state.vscdb"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch("CREATE TABLE ItemTable(key TEXT PRIMARY KEY,value TEXT);")
+        .unwrap();
+    for (key, value) in [
+        ("cursorAuth/accessToken", access),
+        ("cursorAuth/refreshToken", refresh),
+        ("cursorAuth/stripeMembershipType", membership),
+    ] {
+        if let Some(value) = value {
+            connection
+                .execute("INSERT INTO ItemTable VALUES (?1,?2)", [key, value])
+                .unwrap();
+        }
+    }
+    path
 }
 
 fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
@@ -1829,6 +2534,17 @@ fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
             )
             .unwrap();
     }
+    let cli_path = ".config/Cursor/auth.json";
+    write(
+        paths,
+        cli_path,
+        &json!({
+            "accessToken":cursor_jwt("lower-priority-cli"),
+            "refreshToken":"cli-refresh"
+        })
+        .to_string(),
+    );
+    let cli_before = fs::read(paths.root.join(cli_path)).unwrap();
     let (app, subject) = if id == "cursor" {
         ("Cursor", "standard-selected")
     } else {
@@ -1845,7 +2561,7 @@ fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
         "cursorAuth/stripeMembershipType",
     ] {
         let sql = format!("SELECT value FROM ItemTable WHERE key = '{key}' LIMIT 1;");
-        let rows = sqlite_text_rows(&db, &sql);
+        let rows = sqlite_rows(&db, &sql);
         readers.push(reader(
             "sqlite.query",
             json!([db.to_string_lossy(), sql]),
@@ -1909,7 +2625,7 @@ fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
                 &[
                     "Credits",
                     "Total usage",
-                    "Cursor Models",
+                    "Build Models",
                     "Other Models",
                     "Grok Bot usage",
                     "On-demand",
@@ -1926,18 +2642,12 @@ fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
         } else {
             labels(
                 &out,
-                &["Total usage", "Cursor Models", "Other Models", "On-demand"],
+                &["Total usage", "Build Models", "Other Models", "On-demand"],
             );
         }
         assert_eq!(out["plan"], "Pro");
         metric(&out, "Total usage", 25.0, 100.0, json!({"kind":"percent"}));
-        metric(
-            &out,
-            "Cursor Models",
-            10.0,
-            100.0,
-            json!({"kind":"percent"}),
-        );
+        metric(&out, "Build Models", 10.0, 100.0, json!({"kind":"percent"}));
         metric(&out, "Other Models", 40.0, 100.0, json!({"kind":"percent"}));
         metric(&out, "On-demand", 2.5, 10.0, json!({"kind":"dollars"}));
         assert_eq!(
@@ -1949,7 +2659,9 @@ fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
             2_678_400_000_u64
         );
         no_writes(&observed);
+        assert!(observed["fileReads"].as_array().unwrap().is_empty());
         assert_eq!(fs::read(&db).unwrap(), before);
+        assert_eq!(fs::read(paths.root.join(cli_path)).unwrap(), cli_before);
     }
     let (out, observed) = probe_with_readers(
         paths,
@@ -1963,6 +2675,8 @@ fn cursor_controlled_sqlite_case(paths: &HermeticPaths, id: &str) {
     );
     error(&out, "Usage request failed (HTTP 500). Try again later.");
     no_writes(&observed);
+    assert!(observed["fileReads"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(paths.root.join(cli_path)).unwrap(), cli_before);
 }
 
 #[test]
@@ -1983,6 +2697,248 @@ fn cursor_nightly_controlled_sqlite_native_caller_selected_identity_and_quotas()
         return;
     };
     cursor_controlled_sqlite_case(&paths, "cursor-nightly");
+}
+
+#[test]
+fn cursor_stable_cli_auth_is_used_after_encrypted_desktop_auth_without_writes() {
+    let Some(paths) = hermetic::enter(
+        "cursor_stable_cli_auth_is_used_after_encrypted_desktop_auth_without_writes",
+    ) else {
+        return;
+    };
+    let db = cursor_write_auth_db(
+        &paths,
+        "Cursor",
+        Some("cursor-safe-storage:v1:encrypted-access"),
+        Some("cursor-safe-storage:v1:encrypted-refresh"),
+        Some("pro"),
+    );
+    let cli_access = cursor_jwt("stable-cli");
+    let cli_path = ".config/Cursor/auth.json";
+    let cli_auth = json!({"accessToken":cli_access,"refreshToken":"cli-refresh"}).to_string();
+    write(&paths, cli_path, &cli_auth);
+    let cli_before = fs::read(paths.root.join(cli_path)).unwrap();
+    let db_before = fs::read(&db).unwrap();
+    let readers = cursor_reader_fixtures(&db, None, None);
+    let (out, observed) = probe_with_readers(
+        &paths,
+        "cursor",
+        cursor_success_exchanges(&cli_access, "stable-cli", true),
+        Some(readers),
+    );
+
+    assert_eq!(out["plan"], "Pro");
+    assert!(observed["fileReads"].as_array().unwrap().len() == 1);
+    assert!(
+        observed["fileReads"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("/.config/Cursor/auth.json")
+    );
+    assert!(
+        !observed["requests"]
+            .to_string()
+            .contains("cursor-safe-storage:")
+    );
+    assert_eq!(fs::read(paths.root.join(cli_path)).unwrap(), cli_before);
+    assert_eq!(fs::read(db).unwrap(), db_before);
+    no_writes(&observed);
+}
+
+#[test]
+fn cursor_keychain_precedes_stable_cli_auth_file() {
+    let Some(paths) = hermetic::enter("cursor_keychain_precedes_stable_cli_auth_file") else {
+        return;
+    };
+    let db = cursor_write_auth_db(&paths, "Cursor", None, None, Some("pro"));
+    let keychain_access = cursor_jwt("keychain");
+    let cli_access = cursor_jwt("lower-priority-cli");
+    let cli_path = ".config/Cursor/auth.json";
+    write(
+        &paths,
+        cli_path,
+        &json!({"accessToken":cli_access,"refreshToken":"cli-refresh"}).to_string(),
+    );
+    let cli_before = fs::read(paths.root.join(cli_path)).unwrap();
+    let readers = cursor_reader_fixtures(&db, Some(&keychain_access), None);
+    let (out, observed) = probe_with_readers(
+        &paths,
+        "cursor",
+        cursor_success_exchanges(&keychain_access, "keychain", true),
+        Some(readers),
+    );
+
+    assert_eq!(out["plan"], "Pro");
+    assert!(observed["fileReads"].as_array().unwrap().is_empty());
+    assert!(
+        !observed["requests"]
+            .to_string()
+            .contains("lower-priority-cli")
+    );
+    assert_eq!(fs::read(paths.root.join(cli_path)).unwrap(), cli_before);
+    no_writes(&observed);
+}
+
+#[test]
+fn cursor_nightly_never_uses_stable_cli_auth_file() {
+    let Some(paths) = hermetic::enter("cursor_nightly_never_uses_stable_cli_auth_file") else {
+        return;
+    };
+    let db = cursor_write_auth_db(
+        &paths,
+        "Cursor Nightly",
+        Some("cursor-safe-storage:v1:encrypted-access"),
+        Some("cursor-safe-storage:v1:encrypted-refresh"),
+        Some("pro"),
+    );
+    let cli_path = ".config/Cursor/auth.json";
+    write(
+        &paths,
+        cli_path,
+        &json!({
+            "accessToken":cursor_jwt("stable-cli"),
+            "refreshToken":"cli-refresh"
+        })
+        .to_string(),
+    );
+    let cli_before = fs::read(paths.root.join(cli_path)).unwrap();
+    let db_before = fs::read(&db).unwrap();
+    let readers = cursor_reader_fixtures(&db, None, None);
+    let (out, observed) = probe_with_readers(&paths, "cursor-nightly", vec![], Some(readers));
+
+    error(
+        &out,
+        "Cursor Nightly keeps its sign-in encrypted, which CrossUsage cannot read.",
+    );
+    assert!(observed["fileReads"].as_array().unwrap().is_empty());
+    assert!(observed["requests"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(paths.root.join(cli_path)).unwrap(), cli_before);
+    assert_eq!(fs::read(db).unwrap(), db_before);
+    no_writes(&observed);
+}
+
+#[test]
+fn cursor_last_30_days_cost_window_is_removable_and_preserves_source_framing() {
+    let Some(paths) = hermetic::enter(
+        "cursor_last_30_days_cost_window_is_removable_and_preserves_source_framing",
+    ) else {
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+    let fixed_now = chrono::Local
+        .with_ymd_and_hms(today.year(), today.month(), today.day(), 12, 0, 0)
+        .unwrap()
+        .timestamp_millis();
+    let daily = [
+        (today - chrono::Duration::days(31), 800.0),
+        (today - chrono::Duration::days(30), 90.0),
+        (today - chrono::Duration::days(29), 2.0),
+        (today - chrono::Duration::days(1), 3.0),
+        (today, 1.25),
+        (today, 3.75),
+    ]
+    .into_iter()
+    .map(|(date, cost)| {
+        json!({
+            "date":date.format("%Y-%m-%d").to_string(),
+            "totalTokens":100,
+            "inputTokens":80,
+            "outputTokens":20,
+            "costUsd":cost
+        })
+    })
+    .collect::<Vec<_>>();
+
+    for (id, app) in [("cursor", "Cursor"), ("cursor-nightly", "Cursor Nightly")] {
+        let access = cursor_jwt("daily-cost");
+        let db = cursor_write_auth_db(&paths, app, Some(&access), None, Some("pro"));
+        let readers = cursor_reader_fixtures(&db, None, None);
+        let correction =
+            fs::read_to_string(root.join("plugin-overrides").join(format!("{id}.js"))).unwrap();
+        for source in ["events", "csv"] {
+            let prefix = if source == "events" { "≈" } else { "" };
+            for corrected in [false, true] {
+                let export = json!({
+                    "queryMtd": {
+                        "status":"ok",
+                        "data":{"inputTokens":1,"outputTokens":1,"totalTokens":2,"costUsd":1.0,"source":source}
+                    },
+                    "queryDaily": {
+                        "status":"ok",
+                        "data":{"daily":daily.clone(),"source":source}
+                    }
+                });
+                let (out, observed) = probe_with_setup(
+                    &paths,
+                    id,
+                    cursor_success_exchanges(&access, "daily-cost", true),
+                    Some(readers.clone()),
+                    Some(export),
+                    corrected.then_some(correction.as_str()),
+                    Some(fixed_now),
+                );
+                let expected = if corrected { 10.0 } else { 900.0 };
+                assert_eq!(
+                    line(&out, "Last 30 Days")["value"],
+                    format!("{prefix}${expected:.2}"),
+                    "{id}, source={source}, corrected={corrected}: {out}"
+                );
+                assert_eq!(line(&out, "Today")["value"], format!("{prefix}$5.00"));
+                assert_eq!(line(&out, "Yesterday")["value"], format!("{prefix}$3.00"));
+                let subtitle = if source == "events" {
+                    "Estimated at API rates · not billed"
+                } else {
+                    "On-demand usage billed by Cursor"
+                };
+                assert_eq!(line(&out, "Last 30 Days")["subtitle"], subtitle);
+                assert_eq!(line(&out, "MTD usage")["subtitle"], subtitle);
+                assert_eq!(
+                    observed["cursorCalls"],
+                    json!([
+                        {"method":"queryDaily", "options":{"since":"20261109", "until":"20261210"}},
+                        {"method":"queryMtd", "options":{}}
+                    ])
+                );
+                no_writes(&observed);
+            }
+            let outside_export = json!({
+                "queryMtd": {
+                    "status":"ok",
+                    "data":{"inputTokens":1,"outputTokens":1,"totalTokens":2,"costUsd":1.0,"source":source}
+                },
+                "queryDaily": {
+                    "status":"ok",
+                    "data":{"daily":[daily[0].clone(),daily[1].clone(),{"date":"2026-12-11","costUsd":500}],"source":source}
+                }
+            });
+            let (outside, observed) = probe_with_setup(
+                &paths,
+                id,
+                cursor_success_exchanges(&access, "daily-cost", true),
+                Some(readers.clone()),
+                Some(outside_export),
+                Some(correction.as_str()),
+                Some(fixed_now),
+            );
+            assert_eq!(
+                line(&outside, "Last 30 Days")["value"],
+                format!("{prefix}$0.00")
+            );
+            assert_eq!(line(&outside, "Today")["value"], format!("{prefix}$0.00"));
+            assert_eq!(
+                line(&outside, "Yesterday")["value"],
+                format!("{prefix}$0.00")
+            );
+            let outside_subtitle = if source == "events" {
+                json!("Estimated at API rates · not billed")
+            } else {
+                Value::Null
+            };
+            assert_eq!(line(&outside, "Last 30 Days")["subtitle"], outside_subtitle);
+            no_writes(&observed);
+        }
+    }
 }
 
 #[test]
@@ -2019,7 +2975,7 @@ fn perplexity_controlled_sqlite_native_cache_no_group_slash_and_failure() {
     }
     drop(connection);
     let sql = "SELECT hex(b.request_object) AS requestHex FROM cfurl_cache_response r JOIN cfurl_cache_blob_data b ON b.entry_ID = r.entry_ID WHERE r.request_key = 'https://www.perplexity.ai/api/user' ORDER BY r.entry_ID DESC LIMIT 1;";
-    let rows = sqlite_text_rows(&db, sql);
+    let rows = sqlite_rows(&db, sql);
     assert_eq!(rows.as_array().unwrap().len(), 1);
     let readers = vec![reader(
         "sqlite.query",
@@ -2069,4 +3025,94 @@ fn perplexity_controlled_sqlite_native_cache_no_group_slash_and_failure() {
     error(&out, "Unable to connect. Try again later.");
     no_writes(&observed);
     assert_eq!(fs::read(db).unwrap(), before);
+}
+
+#[test]
+fn zai_reset_items_are_cached_per_api_key_and_never_claimed() {
+    let Some(paths) = hermetic::enter("zai_reset_items_are_cached_per_api_key_and_never_claimed")
+    else {
+        return;
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut plugin = manifest::load_plugins_from_dir(&root.join("vendor/crossusage/plugins"))
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == "zai")
+        .expect("load pinned Z.ai plugin");
+    let observation = paths.root.join("zai-reset-observed.json");
+    plugin.entry_script.push_str(&format!(
+        r#"
+        ;(function () {{
+            const target = globalThis.__openusage_plugin;
+            const originalProbe = target.probe;
+            target.probe = function (ctx) {{
+                let key = "zai-key-a";
+                const requests = [];
+                const request = function (options) {{
+                    requests.push({{
+                        method: options.method,
+                        url: options.url,
+                        authorization: options.headers.Authorization
+                    }});
+                    let body;
+                    if (options.url === "https://api.z.ai/api/biz/subscription/list") {{
+                        body = {{data:[{{productName:"GLM Coding Max"}}]}};
+                    }} else if (options.url === "https://api.z.ai/api/monitor/usage/quota/limit") {{
+                        body = {{data:{{limits:[{{type:"TOKENS_LIMIT",unit:3,percentage:42}}]}}}};
+                    }} else if (options.url === "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL") {{
+                        body = key === "zai-key-a"
+                            ? {{success:true,data:{{fiveHourResets:[{{recordId:101,available:true,
+                                expireTime:"2099-01-01 00:00:00",grantType:"MONTHLY"}}],weekResets:[]}}}}
+                            : {{success:true,data:{{fiveHourResets:[{{recordId:202,available:true,
+                                expireTime:"2099-02-01 00:00:00",grantType:"BONUS"}}],weekResets:[]}}}};
+                    }} else {{
+                        throw new Error("Unexpected Z.ai request: " + options.url);
+                    }}
+                    return {{status:200,headers:{{}},bodyText:JSON.stringify(body)}};
+                }};
+                ctx.host.env.get = function (name) {{
+                    return name === "ZAI_API_KEY" ? key : undefined;
+                }};
+                ctx.host.http.request = request;
+                const first = originalProbe(ctx);
+                const cached = originalProbe(ctx);
+                key = "zai-key-b";
+                const changed = originalProbe(ctx);
+                ctx.host.fs.writeText({observation}, JSON.stringify({{
+                    requests: requests,
+                    outputs: [first, cached, changed]
+                }}));
+                return changed;
+            }};
+        }})();
+        "#,
+        observation = json!(observation.to_string_lossy())
+    ));
+
+    let result = runtime::run_probe_in_sandbox(&plugin, &paths.app_data, "test", None, &paths.root);
+    assert_eq!(result.outputs.len(), 1, "{:?}", result.outputs);
+    let output = serde_json::to_value(&result.outputs[0]).unwrap();
+    let observed: Value = serde_json::from_str(&fs::read_to_string(observation).unwrap()).unwrap();
+    let resets_url = "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL";
+    assert_eq!(
+        observed["requests"],
+        json!([
+            {"method":"GET", "url":"https://api.z.ai/api/biz/subscription/list", "authorization":"Bearer zai-key-a"},
+            {"method":"GET", "url":"https://api.z.ai/api/monitor/usage/quota/limit", "authorization":"Bearer zai-key-a"},
+            {"method":"GET", "url":resets_url, "authorization":"Bearer zai-key-a"},
+            {"method":"GET", "url":"https://api.z.ai/api/biz/subscription/list", "authorization":"Bearer zai-key-a"},
+            {"method":"GET", "url":"https://api.z.ai/api/monitor/usage/quota/limit", "authorization":"Bearer zai-key-a"},
+            {"method":"GET", "url":"https://api.z.ai/api/biz/subscription/list", "authorization":"Bearer zai-key-b"},
+            {"method":"GET", "url":"https://api.z.ai/api/monitor/usage/quota/limit", "authorization":"Bearer zai-key-b"},
+            {"method":"GET", "url":resets_url, "authorization":"Bearer zai-key-b"}
+        ])
+    );
+    let expected_items = ["101", "101", "202"];
+    for (index, claim_id) in expected_items.iter().enumerate() {
+        assert_eq!(
+            observed["outputs"][index]["lines"][1]["resetCreditItems"][0]["claimId"],
+            *claim_id
+        );
+    }
+    assert_eq!(output["lines"][1]["resetCreditItems"][0]["claimId"], "202");
+    assert_eq!(output["lines"][1]["resetCreditItems"][0]["kind"], "session");
 }

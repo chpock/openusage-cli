@@ -720,7 +720,10 @@ async fn executor_reports_owner_panics_through_its_failure_channel() {
     let result = executor
         .refresh(synthetic_plugin(1), vec![AuthSource::Native])
         .await;
-    assert!(matches!(result, Err(ExecutorError::WorkerFailed(_))));
+    assert!(matches!(
+        result,
+        Err(ExecutorError::WorkerFailed(ExecutorFailure::WorkerPanicked))
+    ));
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
         failure_receiver.wait_for(|failure| failure.is_some()),
@@ -803,7 +806,7 @@ async fn executor_reports_mid_refresh_panic_with_retained_runtimes() {
         executor
             .refresh(synthetic_plugin(1), vec![AuthSource::Native])
             .await,
-        Err(ExecutorError::WorkerFailed(_))
+        Err(ExecutorError::WorkerFailed(ExecutorFailure::WorkerPanicked))
     ));
     tokio::time::timeout(
         std::time::Duration::from_secs(2),

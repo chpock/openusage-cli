@@ -75,11 +75,11 @@ impl Exporter {
             use std::os::unix::fs::PermissionsExt;
             workspace.permissions(fs::Permissions::from_mode(0o700));
         }
-        let Ok(workspace) = workspace.tempdir_in(&self.temp_root) else {
+        let Ok(workspace) = process_io::Workspace::create(&workspace, &self.temp_root) else {
             return json!({"status":"runner_failed"});
         };
         let result = self
-            .export_in(&options, workspace.path())
+            .export_in(&options, &workspace)
             .unwrap_or_else(|_| json!({"status":"runner_failed"}));
         if workspace.close().is_err() {
             return json!({"status":"runner_failed"});
@@ -100,10 +100,18 @@ impl Exporter {
         command
     }
 
-    fn export_in(&self, options: &ExportOptions, root: &Path) -> io::Result<Value> {
-        for (_, directory) in PRIVATE_DIRECTORIES {
-            private_directory(&root.join(directory))?;
-        }
+    fn export_in(
+        &self,
+        options: &ExportOptions,
+        workspace: &process_io::Workspace,
+    ) -> io::Result<Value> {
+        workspace.prepare(|root| {
+            for (_, directory) in PRIVATE_DIRECTORIES {
+                private_directory(&root.join(directory))?;
+            }
+            Ok(())
+        })?;
+        let root = workspace.path();
         let program = self.candidates.iter().find(|candidate| {
             let mut command = self.command(candidate, root);
             command.arg("--help");
@@ -114,16 +122,19 @@ impl Exporter {
             return Ok(json!({"status":"no_runner"}));
         };
 
-        private_directory(&root.join(".fireworks"))?;
-        let mut auth = OpenOptions::new();
-        auth.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            auth.mode(0o600);
-        }
-        auth.open(root.join(".fireworks/auth.ini"))?
-            .write_all(format!("[fireworks]\napi_key = {}\n", options.api_key.trim()).as_bytes())?;
+        workspace.prepare(|root| {
+            private_directory(&root.join(".fireworks"))?;
+            let mut auth = OpenOptions::new();
+            auth.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                auth.mode(0o600);
+            }
+            auth.open(root.join(".fireworks/auth.ini"))?.write_all(
+                format!("[fireworks]\napi_key = {}\n", options.api_key.trim()).as_bytes(),
+            )
+        })?;
         let filename = format!(
             "{}.csv",
             root.file_name()

@@ -2,50 +2,31 @@ globalThis.__openusage_ast_patch = {
   functions: [
     { target: "loadApiKey", with: "patchLoadApiKey", mode: "wrap" },
     { target: "requestJson", with: "patchRequestJson", mode: "wrap" },
-    { target: "creditsLines", with: "patchCreditsLines", mode: "wrap" },
-    { target: "appendSpend", with: "patchAppendSpend", mode: "wrap" },
+    { target: "formatUsd", with: "patchFormatUsd", mode: "wrap" },
+    { target: "buildModelBreakdown", with: "patchBuildModelBreakdown", mode: "wrap" },
   ],
 };
 
-var patchCreditsLines = (function () {
-  function readNumber(value) {
-    if (typeof value === "number") return Number.isFinite(value) ? value : null;
-    if (typeof value !== "string" || !value.trim()) return null;
-    var number = Number(value);
-    return Number.isFinite(number) ? number : null;
+// CU-001: only bypass native formatting when converting finite USD to cents would overflow.
+function patchFormatUsd(original, ctx, dollars) {
+  if (Number.isFinite(dollars) && dollars > 0 && !Number.isFinite(dollars * 100)) {
+    return "$" + String(dollars);
   }
+  return original(ctx, dollars);
+}
 
-  function usdText(ctx, amount) {
-    var cents = amount * 100;
-    // Numbers this large cannot carry fractional-dollar precision.
-    return "$" + String(Number.isFinite(cents) ? ctx.fmt.dollars(cents) : amount);
+// CU-010: only the displayed cost is rounded. All shares use the same basis.
+function patchBuildModelBreakdown(original, byModel, totalSpend, totalTokens) {
+  var rows = original(byModel, totalSpend, totalTokens);
+  if (!rows) return rows;
+  var total = totalSpend > 0 ? totalSpend : totalTokens;
+  for (var i = 0; i < rows.length; i++) {
+    var model = byModel[rows[i].model];
+    var amount = totalSpend > 0 ? model.spend : model.tokens;
+    rows[i].percent = total > 0 ? Math.round((amount / total) * 1000) / 10 : 0;
   }
-
-  globalThis.patchAppendSpend = function (original, ctx, value, label, lines) {
-    var before = lines.length;
-    original(ctx, value, label, lines);
-    if (lines.length > before) {
-      lines[before].value = usdText(ctx, Math.max(0, readNumber(value)));
-    }
-  };
-
-  return function (original, ctx, data) {
-    var lines = original(ctx, data);
-    for (var i = 0; i < lines.length; i += 1) {
-      if (lines[i].type === "text" && lines[i].label === "Balance") {
-        var used = Math.max(0, readNumber(data.total_usage));
-        var credits = Math.max(0, readNumber(data.total_credits) || 0);
-        lines[i].value = usdText(ctx, Math.max(0, credits - used));
-      }
-    }
-    return lines;
-  };
-})();
-
-var patchAppendSpend = (function () {
-  return globalThis.patchAppendSpend;
-})();
-
+  return rows;
+}
 
 globalThis.__openusage_function_overrides = {
   functions: [

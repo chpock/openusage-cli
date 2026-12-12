@@ -1,108 +1,10 @@
 mod support;
 
-use openusage_cli::{
-    config::{DEFAULT_AUTH_SOURCES, EnabledAuthSources},
-    plugin_engine::manifest,
-};
+use openusage_cli::{config::EnabledAuthSources, plugin_engine::manifest};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
+use support::credential_fixture::{AUTH, auth, probe, probe_with_sources, write};
 use support::hermetic::{self, HermeticPaths};
-use support::override_runner::{
-    ProviderOutcome, ProviderSpec, run_provider_probe, run_provider_probe_with_auth_sources,
-};
-
-use support::credential_fixture::{AUTH, auth, probe, write};
-
-// Minimal plugin contracts isolate core source selection from provider HTTP and filesystem APIs.
-// Actual pinned probes and credential persistence are covered by the sandbox fixtures above.
-fn selected_routes(id: &str, selection: &str, options: Value) -> (Vec<Value>, Value) {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let override_source =
-        fs::read_to_string(root.join("plugin-overrides").join(format!("{id}.js"))).unwrap();
-    let harness = format!(
-        r#"
-        var observed = {{requests:[], writes:[], subscriptions:[]}};
-        globalThis.__test_state = {{}};
-        var document = {document};
-        var reject = {reject};
-        globalThis.__openusage_ctx = {{host:{{fs:{{
-            exists: function () {{return true;}},
-            readText: function () {{return JSON.stringify(document);}},
-            subscribeFile: function (path) {{observed.subscriptions.push(path); __fixture_call({{op:"record",kind:"subscribe",value:path}});}}
-        }}}}}};
-    "#,
-        document = auth(),
-        reject = options["reject"] == true
-    );
-    let loaders = if id == "claude" {
-        r#"
-        function loadCredentials(ctx) {return {oauth:{accessToken:'native-claude'}};}
-        function saveCredentials() {}
-        function refreshToken() {}
-        function needsRefresh() {return false;}
-        function fetchUsage() {return {status:200};}
-        function queryTokenUsage() {}
-        function selectedToken(ctx) {return loadCredentials(ctx).oauth.accessToken;}
-        "#
-    } else {
-        r#"
-        function loadApiKey(ctx) {return 'native-router';}
-        function requestJson() {return {status:200};}
-        function creditsLines() {return [];}
-        function appendSpend() {}
-        function selectedToken(ctx) {return loadApiKey(ctx);}
-        "#
-    };
-    let plugin = format!(
-        r#"{loaders}
-        // The pinned Claude override structurally patches these named targets.
-        function lookupLivePlan(ctx, accessToken, oauth) {{return null;}}
-        function probe(ctx) {{
-            if (false) {{
-                var nowMs = Date.now();
-                var backoffMs = 0;
-                nowMs + backoffMs;
-            }}
-            var token = selectedToken(ctx);
-            var request = {{headers:{{Authorization:'Bearer ' + token}}}};
-            observed.requests.push(request);
-            __fixture_call({{op:"record",kind:"request",value:request}});
-            if (reject && token.indexOf('oc-') === 0) throw 'Selected credentials rejected';
-            return {{lines:[{{type:'text',label:'Token',value:token}}]}};
-        }}
-        globalThis.__openusage_plugin = {{probe:probe}};
-    "#
-    );
-    let spec = ProviderSpec {
-        shared_fixture: Some(support::override_runner::SharedFixture::default()),
-        plugin_id: id,
-        plugin_name: id,
-        plugin_source: &plugin,
-        override_source: Some(&override_source),
-        harness: &harness,
-        setup: "",
-        assertion: Some("JSON.stringify(observed)"),
-    };
-    let selection: EnabledAuthSources = serde_yaml::from_str(selection).unwrap();
-    let outcome = if selection.for_plugin(id) == DEFAULT_AUTH_SOURCES {
-        run_provider_probe(&spec)
-    } else {
-        run_provider_probe_with_auth_sources(&spec, selection.for_plugin(id))
-    };
-    let ProviderOutcome::Probe { result, assertion } = outcome;
-    let outputs = result
-        .outputs
-        .iter()
-        .map(|output| serde_json::to_value(output).unwrap())
-        .collect();
-    (
-        outputs,
-        assertion
-            .unwrap()
-            .external
-            .expect("shared external observations"),
-    )
-}
 
 fn native(paths: &HermeticPaths) {
     write(paths, ".claude/.credentials.json", &json!({"claudeAiOauth":{
@@ -177,6 +79,8 @@ fn opencode_credentials_keep_native_accounts_and_metrics_separate() {
                     .all(|l| l["label"] != "Today")
             );
         } else {
+            assert_eq!(line(&outputs[0], "Balance")["value"], "$7.5");
+            assert_eq!(line(&outputs[0], "Today")["value"], "$1.25");
             assert_eq!(line(&outputs[1], "Balance")["value"], "$6");
             assert_eq!(line(&outputs[1], "Today")["value"], "$1.25");
         }
@@ -209,30 +113,48 @@ fn opencode_credentials_keep_native_accounts_and_metrics_separate() {
 
 #[test]
 fn opencode_sources_filter_before_probe_and_never_fall_back() {
-    for id in ["claude", "openrouter"] {
-        for (selection, origins, requests) in [
-            (
-                "{default: [native, opencode]}",
-                vec!["native", "opencode"],
-                2,
-            ),
-            ("{default: [native]}", vec!["native"], 1),
-            ("{default: [opencode]}", vec!["opencode"], 1),
-            ("{default: []}", vec![], 0),
+    let Some(paths) = hermetic::enter("opencode_sources_filter_before_probe_and_never_fall_back")
+    else {
+        return;
+    };
+    native(&paths);
+    for (id, provider) in [("claude", "claude"), ("openrouter", "router")] {
+        write(&paths, AUTH, &auth().to_string());
+        let selected = |selection: &str, options| {
+            let sources: EnabledAuthSources = serde_yaml::from_str(selection).unwrap();
+            probe_with_sources(&paths, id, options, sources.for_plugin(id))
+        };
+        for (selection, origins) in [
+            ("{default: [native, opencode]}", vec!["native", "opencode"]),
+            ("{default: [native]}", vec!["native"]),
+            ("{default: [opencode]}", vec!["opencode"]),
+            ("{default: []}", vec![]),
         ] {
-            let (outputs, obs) = selected_routes(id, selection, json!({}));
+            let (outputs, obs) = selected(selection, json!({}));
             assert_accounts(&outputs, &origins);
-            assert_eq!(obs["requests"].as_array().unwrap().len(), requests);
+            let expected = origins
+                .iter()
+                .flat_map(|origin| {
+                    let prefix = if *origin == "native" { "native" } else { "oc" };
+                    // Claude reads usage and profile; OpenRouter reads credits and key details.
+                    std::iter::repeat_n(format!("Bearer {prefix}-{provider}"), 2)
+                })
+                .collect::<Vec<_>>();
+            let tokens = obs["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["headers"]["Authorization"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            assert_eq!(tokens, expected);
             assert_eq!(obs["writes"], json!([]));
         }
-        let (outputs, obs) = selected_routes(id, "{default: [opencode]}", json!({"reject":true}));
+        let (outputs, obs) = selected("{default: [opencode]}", json!({"reject":true}));
         assert_accounts(&outputs, &["opencode"]);
         assert!(!error(&outputs[0]).is_empty());
-        assert!(obs["requests"].as_array().unwrap().iter().all(|r| {
-            r["headers"]["Authorization"]
-                .as_str()
-                .is_none_or(|v| !v.contains("native"))
-        }));
+        let requests = obs["requests"].as_array().unwrap();
+        assert_eq!(requests.len(), if id == "claude" { 3 } else { 2 });
+        assert!(requests.iter().all(|r| !r.to_string().contains("native-")));
     }
 }
 
@@ -563,8 +485,21 @@ fn claude_refresh_does_not_overwrite_a_replaced_opencode_login() {
     let mut doc = auth();
     doc["anthropic"]["expires"] = json!(0);
     write(&paths, AUTH, &doc.to_string());
+    // Keep an unauthenticated native result without adding a second HTTP login.
+    write(
+        &paths,
+        ".claude/projects/test/session.jsonl",
+        &json!({
+            "timestamp":chrono::Utc::now().to_rfc3339(), "requestId":"r-local", "costUSD":0.75,
+            "message":{"id":"local", "model":"claude-sonnet-4-20250514", "usage":{"input_tokens":32,"output_tokens":8}}
+        }).to_string(),
+    );
     let (outputs, obs) = probe(&paths, "claude", json!({"replaceLoginDuringRefresh":true}));
     assert_accounts(&outputs, &["native", "opencode"]);
+    assert_eq!(
+        line(&outputs[0], "Last 30 Days")["value"],
+        "$0.75 · 40 tokens"
+    );
     assert_eq!(
         error(&outputs[1]),
         "OpenCode anthropic credentials changed during refresh."

@@ -193,6 +193,12 @@ impl DaemonState {
         self.refresh_lifecycle.stop();
     }
 
+    /// Final process teardown only: stop outstanding helper jobs and prevent new launches.
+    /// Do not call at admission close; accepted refreshes still have their normal drain.
+    pub fn terminate_plugin_helpers(&self) {
+        self.executor.terminate_helpers();
+    }
+
     pub async fn wait_for_refreshes(&self) {
         self.refresh_lifecycle.wait_until_idle().await;
     }
@@ -667,6 +673,7 @@ mod tests {
             status_dot: None,
             expiry_tooltip: None,
             reset_credit_expiries: None,
+            reset_credit_items: None,
         }
     }
 

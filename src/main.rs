@@ -427,7 +427,6 @@ struct RuntimeDirectories {
     test_runtime_dir: Option<PathBuf>,
 }
 
-#[derive(Clone)]
 struct InitializedRuntimeContext {
     daemon: Arc<DaemonState>,
     app_data_dir: PathBuf,
@@ -435,6 +434,14 @@ struct InitializedRuntimeContext {
     plugin_overrides_dir: Option<PathBuf>,
     active_plugin_ids: Vec<String>,
     inactive_plugin_ids: Vec<String>,
+}
+
+impl Drop for InitializedRuntimeContext {
+    fn drop(&mut self) {
+        // This single owner leaves scope before exit or exec, even on error.
+        // Accepted refreshes can still hold daemon handles after the drain deadline.
+        self.daemon.terminate_plugin_helpers();
+    }
 }
 
 fn build_restart_watch_inputs(

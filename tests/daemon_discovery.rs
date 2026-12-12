@@ -8,6 +8,13 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+#[path = "daemon_discovery/helper_shutdown.rs"]
+mod helper_shutdown;
+#[cfg(target_os = "linux")]
+#[path = "support/hermetic.rs"]
+mod hermetic;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -1501,26 +1508,32 @@ fn daemon_restart_reexecutes_while_incomplete_http_body_is_held() {
 fn spawn_synthetic_lifecycle_daemon(
     home: &Path,
     app_data: &Path,
+    id: &str,
     script: &str,
     override_source: &str,
 ) -> DaemonProcess {
     let plugins = home.join("plugins");
-    let plugin = plugins.join("drain-fixture");
+    let plugin = plugins.join(id);
     let overrides = home.join("overrides");
     fs::create_dir_all(&plugin).unwrap();
     fs::create_dir_all(&overrides).unwrap();
     fs::create_dir_all(app_data).unwrap();
-    fs::write(plugin.join("plugin.json"),serde_json::json!({
-        "schemaVersion":1,"id":"drain-fixture","name":"Synthetic lifecycle fixture","version":"1",
-        "entry":"plugin.js","icon":"icon.svg","lines":[]
-    }).to_string()).unwrap();
+    fs::write(
+        plugin.join("plugin.json"),
+        serde_json::json!({
+            "schemaVersion":1,"id":id,"name":"Synthetic lifecycle fixture","version":"1",
+            "entry":"plugin.js","icon":"icon.svg","lines":[]
+        })
+        .to_string(),
+    )
+    .unwrap();
     fs::write(plugin.join("plugin.js"), script).unwrap();
     fs::write(
         plugin.join("icon.svg"),
         "<svg xmlns=\"http://www.w3.org/2000/svg\"/>",
     )
     .unwrap();
-    fs::write(overrides.join("drain-fixture.js"), override_source).unwrap();
+    fs::write(overrides.join(format!("{id}.js")), override_source).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_openusage-cli"));
     command
         .args([
@@ -1533,7 +1546,7 @@ fn spawn_synthetic_lifecycle_daemon(
             "--refresh-interval-secs",
             "0",
             "--enabled-plugins",
-            "drain-fixture",
+            id,
             "--enabled-auth-sources",
             "{default: [native]}",
             "--log-level",
@@ -1549,6 +1562,7 @@ fn spawn_synthetic_lifecycle_daemon(
         .arg(app_data)
         .env_clear()
         .env("HOME", home)
+        .env("PATH", home.join("bin"))
         .env("CODEX_HOME", home.join(".codex"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1590,7 +1604,8 @@ fn blocked_native_probe_lifecycle_case(restart: bool) {
     "#,
         url = serde_json::json!(format!("http://{}/held", listener.local_addr().unwrap()))
     );
-    let mut daemon = spawn_synthetic_lifecycle_daemon(&home, &app_data, &script, "");
+    let mut daemon =
+        spawn_synthetic_lifecycle_daemon(&home, &app_data, "drain-fixture", &script, "");
     let endpoint_path = home
         .join(".run")
         .join("openusage-cli")
@@ -1711,6 +1726,7 @@ fn daemon_owner_panic_exits_unsuccessfully_with_a_visible_error() {
     let mut daemon = spawn_synthetic_lifecycle_daemon(
         &home,
         &app_data,
+        "drain-fixture",
         "globalThis.__openusage_plugin = {probe(){return {lines:[]};}};",
         "globalThis.__openusage_function_overrides = {functions:new Array(2147483648)};",
     );

@@ -34,6 +34,24 @@ pub struct ModelSpendBreakdown {
     pub percent: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetCreditItem {
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MetricLine {
@@ -47,6 +65,8 @@ pub enum MetricLine {
         expiry_tooltip: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reset_credit_expiries: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reset_credit_items: Option<Vec<ResetCreditItem>>,
     },
     Progress {
         label: String,
@@ -179,12 +199,6 @@ fn run_probe_with_account_timeout(
             }
             return error_output(plugin, "ls wrapper patch failed".to_string());
         }
-        if host_api::patch_ccusage_wrapper(&ctx).is_err() {
-            if deadline.has_elapsed() {
-                return error_output(plugin, timeout_message.clone());
-            }
-            return error_output(plugin, "ccusage wrapper patch failed".to_string());
-        }
         if host_api::patch_usage_daily_wrapper(&ctx).is_err() {
             if deadline.has_elapsed() {
                 return error_output(plugin, timeout_message.clone());
@@ -232,6 +246,12 @@ fn run_probe_with_account_timeout(
                 return error_output(plugin, timeout_message.clone());
             }
             return error_output(plugin, "fireworks wrapper patch failed".to_string());
+        }
+        if host_api::patch_agy_wrapper(&ctx).is_err() {
+            if deadline.has_elapsed() {
+                return error_output(plugin, timeout_message.clone());
+            }
+            return error_output(plugin, "agy wrapper patch failed".to_string());
         }
         if host_api::patch_chromium_cookies_wrapper(&ctx).is_err() {
             if deadline.has_elapsed() {
@@ -487,6 +507,45 @@ fn parse_reset_credit_expiries(line: &Object) -> Option<Vec<String>> {
     }
 }
 
+fn parse_optional_nonempty_string(obj: &Object, key: &str) -> Option<String> {
+    let text = obj.get::<_, String>(key).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn parse_reset_credit_items(line: &Object) -> Option<Vec<ResetCreditItem>> {
+    let arr: Array = line.get("resetCreditItems").ok()?;
+    let mut out = Vec::new();
+    let len = arr.len();
+    for idx in 0..len {
+        let Ok(item) = arr.get::<Object>(idx) else {
+            continue;
+        };
+        let Some(expires_at) = parse_optional_nonempty_string(&item, "expiresAt") else {
+            continue;
+        };
+        let usable = item.get::<_, bool>("usable").ok();
+        out.push(ResetCreditItem {
+            expires_at,
+            kind: parse_optional_nonempty_string(&item, "kind"),
+            claim_id: parse_optional_nonempty_string(&item, "claimId"),
+            grant_type: parse_optional_nonempty_string(&item, "grantType"),
+            reset_type: parse_optional_nonempty_string(&item, "resetType"),
+            usable,
+            confirm_detail: parse_optional_nonempty_string(&item, "confirmDetail"),
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
 fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
     let lines: Array = result
         .get("lines")
@@ -511,6 +570,7 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                 let status_dot = line.get::<_, String>("statusDot").ok();
                 let expiry_tooltip = line.get::<_, String>("expiryTooltip").ok();
                 let reset_credit_expiries = parse_reset_credit_expiries(&line);
+                let reset_credit_items = parse_reset_credit_items(&line);
                 out.push(MetricLine::Text {
                     label,
                     value,
@@ -520,6 +580,7 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, String> {
                     status_dot,
                     expiry_tooltip,
                     reset_credit_expiries,
+                    reset_credit_items,
                 });
             }
             "progress" => {

@@ -213,8 +213,9 @@ http://127.0.0.1:6738
   provider's cached snapshots.
 
   Vendored plugins do not natively implement `discoverAccounts`, but the
-  bundled Codex, Copilot, Claude and OpenRouter overrides add it. Alongside
-  `default`, Codex and Copilot inspect these OpenCode auth candidates in stable
+  bundled Codex, Copilot, Claude, OpenRouter and OpenCode Go overrides add it.
+  All five support [Pi credentials](plugin-overrides.md#pi-credentials).
+  Alongside `default`, Codex and Copilot inspect these OpenCode auth candidates in stable
   path-index order:
 
   1. `~/.local/share/opencode/auth.json` (candidate 0)

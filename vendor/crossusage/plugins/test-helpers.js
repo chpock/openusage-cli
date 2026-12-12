@@ -107,9 +107,6 @@ export const makeCtx = () => {
       ls: {
         discover: vi.fn(() => null),
       },
-      ccusage: {
-        query: vi.fn(() => null),
-      },
       usageDaily: {
         ingest: vi.fn(),
       },
@@ -158,6 +155,7 @@ export const makeCtx = () => {
       if (opts.statusDot) line.statusDot = opts.statusDot
       if (opts.expiryTooltip) line.expiryTooltip = opts.expiryTooltip
       if (opts.resetCreditExpiries) line.resetCreditExpiries = opts.resetCreditExpiries
+      if (opts.resetCreditItems) line.resetCreditItems = opts.resetCreditItems
       return line
     },
     progress: (opts) => {

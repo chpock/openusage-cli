@@ -226,6 +226,19 @@ rules as the actual job. Verify its entire lifetime: input delivery, output
 draining, inherited-pipe EOF, termination and cleanup—not just waiting for its
 direct child. Test timeout and failure paths with descendants holding pipes;
 cleanup must preserve unrelated processes and must not expose secrets.
+If execution can overlap daemon shutdown or restart, hold a child and descendant
+open across each transition and check their identities after exit or replacement.
+If the parent replaces itself, check that it collected the direct child's exit
+status before replacement, including when the helper closed its pipes early.
+A process can stop running but remain a zombie under the replacement parent.
+If cleanup relies on a numeric process or group ID, verify what prevents reuse
+until the last signal, including under inherited child-reaping policies.
+Observe actual launches and signals; a missing target is not proof of safe cleanup.
+Bound the transition independently of the command timeout, and verify a successful
+return from work released within the normal grace period.
+A timeout enforced by the old process cannot run after that process is gone.
+For output caps, use otherwise valid responses at and just over the limit,
+including bytes on both streams, so a parse failure cannot stand in for enforcement.
 
 When refreshed credentials must be written back, verify that storage operations
 retain the selected source/account identity. A lookup selector or a default slot
@@ -362,7 +375,7 @@ do not extend that exception to ordinary provider probes.
    files, assets, IDs, or loading requirements changed. Check release mock
    exclusion, stale-file removal, override inclusion and required upstream
    copyright/license notices. Distinguish layout-only checks from full release
-    or cross-architecture builds; inspect warnings and required metadata even if
+   or cross-architecture builds; inspect warnings and required metadata even if
    the packaging command returns zero. Record dependency-metadata overrides,
    missing tools and unrun required checks.
 7. Obtain independent review of the actual final changes and supporting report.
@@ -408,6 +421,8 @@ actual cause.
 | A new guarded capability supplies the only useful input on a supported platform. | Trace all credential/data fallbacks and test a successful platform-specific path; do not call the provider compatible merely because an absent function is caught. |
 | A native plugin uses existing generic APIs to access a new sensitive source. | Review effective credential access, transmission and source precedence; obtain any required permission decision even when no new host method is added. Verify with synthetic sources, not live credentials. |
 | New native helpers perform their own network, filesystem or subprocess I/O. | Preserve existing proxy, sandbox, timeout, redaction and process-lifecycle policies; exercise those policies through the new helper, not only the older generic API. |
+| New response fields carry sensitive identifiers. | Verify request URLs, response previews and warnings separately at the actual log level. Use distinct synthetic markers and compare with the previous executable. Vary whitespace, escape spellings, short nested values and ambiguous delimiters that can occur inside opaque values. Check mixed text separately from complete structured responses. Verify that complete previews parse and keep field boundaries. Assert unchanged wire data and provider results independently. |
+| A helper deadline or temporary-file cleanup depends on the lifetime of its caller. | Exercise shutdown and restart with a real in-flight job that exceeds the normal drain. Check the original process and its descendants by stable identity, and verify removal of any private temporary data after exit or replacement. An in-process timeout test alone cannot prove this. |
 | Existing success fixtures become invalid under the target provider contract. | Replace them with authoritative successful response shapes and assert meaningful non-error metrics plus exact interactions. Retain the old invalid response as an explicit failure case; do not weaken production validation to make the test pass. |
 | Upstream plugin behavior conflicts with its host contract or provider units. | Verify both implementations and authoritative provider evidence; distinguish an upstream defect from a local host gap. Decide a narrowly scoped correction or explicit limitation, preserving unrelated shared semantics and verbatim vendor content. |
 | Enabling a previously absent capability makes another branch reachable. | Analyze and test the complete capability chain before enabling it, including output parsing, persistence and failures. Keep currently unreachable defects separate from existing runtime failures. |
@@ -422,6 +437,11 @@ actual cause.
 | A multi-profile reader and its caller use different completeness rules. | Exercise the actual minimum accepted credential/session shape against competing profiles. Keep profile identities separate; correct selection at the caller boundary or approve an additive reader contract rather than embedding provider-specific requirements into generic storage. |
 | A native reader copies a live database and its journal independently. | Distinguish a private read-only copy from a consistent source snapshot. Verify journal/copy errors and cleanup; obtain a decision on native compatibility versus lock/snapshot guarantees, without claiming both. |
 | An update may make a first-party upstream repair obsolete. | Recheck its registered invariant against candidate native behavior with only that repair disabled. Remove only proven-obsolete code, keep unrelated override features and regression coverage, and record the verified-good upstream revision and retirement evidence. |
+| An upstream caller disappears or merges into another provider. | Distinguish removal of the affected operation from a verified native fix. Exercise the replacement and check actual configuration, exact-ID selection, overrides and installed payloads for stale entries. Preserve the old defect record and shared invariants. |
+| A restriction must hold independently of user-selectable overrides. | Exercise the shipped caller without an override directory and with an unrelated override. Observe attempted reads as well as outgoing requests, including proxy and redirect paths. State the boundary for custom code and mixed binary/data versions. |
+| A metric combines independent readers or reports a rolling calendar window. | Compare their credential and provenance rules, including previously cached rows. Check distinct amounts immediately inside and outside both date boundaries; correct the displayed metric without truncating data needed elsewhere. |
+| A breakdown reports percentage shares. | Check mixed free and paid entries, values below display precision and a zero total. Verify the numerator and denominator use one basis across the full window before rounding or limiting displayed rows. |
+| A cached aggregate can be filled from previously cached inputs. | Reproduce an input refresh failure with a warm cache. Verify returned values, source, aggregate lifetime and the next request count separately. Check upstream policy before changing fallback or freshness rules. |
 | Passing tests replace a sensitive data-source boundary. | Record whether they prove a parser/backend, a native caller, or the integrated host path. Preserve real shared validation, match exact source/query inputs and reject unexpected interactions; do not infer backend or live interoperability from caller fixtures. |
 | Packaging reports success but warns about omitted checks or metadata. | Inspect the actual artifact and required metadata, retain the warning, and report missing validation explicitly. Build and resolve dependencies in a matching distribution environment when the host cannot supply its tools. Check library requirements against generator policy and the distribution's dependency closure: a flat ELF library list is not the package dependency graph, and a base image can mask missing declarations. A zero exit code or successful installation alone does not establish complete metadata or every build/install target. |
 | Imported runtime code or embedded data carries redistribution notices. | Preserve provenance and the required notices in every package layout; verify the installed notice bytes rather than only its presence in the repository. |

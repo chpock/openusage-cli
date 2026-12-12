@@ -38,6 +38,24 @@ pub struct ModelSpendBreakdown {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResetCreditItem {
+    pub expires_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm_detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum MetricLine {
     Text {
@@ -56,6 +74,8 @@ pub enum MetricLine {
             skip_serializing_if = "Option::is_none"
         )]
         reset_credit_expiries: Option<Vec<String>>,
+        #[serde(rename = "resetCreditItems", skip_serializing_if = "Option::is_none")]
+        reset_credit_items: Option<Vec<ResetCreditItem>>,
     },
     Progress {
         label: String,
@@ -1412,6 +1432,42 @@ fn parse_reset_credit_expiries(line: &Object) -> rquickjs::Result<Option<Vec<Str
     Ok(if out.is_empty() { None } else { Some(out) })
 }
 
+fn parse_reset_credit_items(line: &Object) -> rquickjs::Result<Option<Vec<ResetCreditItem>>> {
+    let Some(items): Option<Array> = output_property(line, "resetCreditItems")? else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for index in 0..output_array_len(&items)? {
+        let Some(item): Option<Object> = output_property(items.as_object(), index as u32)? else {
+            continue;
+        };
+        let text = |field: &str| -> rquickjs::Result<Option<String>> {
+            Ok(output_property::<String>(&item, field)?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()))
+        };
+        let Some(expires_at) = text("expiresAt")? else {
+            continue;
+        };
+        if time::OffsetDateTime::parse(&expires_at, &time::format_description::well_known::Rfc3339)
+            .is_err()
+        {
+            log::warn!("invalid resetCreditItems timestamp at index {index}, omitting");
+            continue;
+        }
+        out.push(ResetCreditItem {
+            expires_at,
+            kind: text("kind")?,
+            claim_id: text("claimId")?,
+            reset_type: text("resetType")?,
+            grant_type: text("grantType")?,
+            usable: output_property(&item, "usable")?,
+            confirm_detail: text("confirmDetail")?,
+        });
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
 // Native parsing is not interruptible by QuickJS; bound the input scan as well
 // as the emitted chart, including invalid points in the limit.
 const MAX_BAR_CHART_POINTS: usize = 366;
@@ -1537,6 +1593,7 @@ fn parse_lines(result: &Object) -> Result<Vec<MetricLine>, OutputDecodeError> {
                     status_dot: output_property::<String>(&line, "statusDot")?,
                     expiry_tooltip: output_property::<String>(&line, "expiryTooltip")?,
                     reset_credit_expiries: parse_reset_credit_expiries(&line)?,
+                    reset_credit_items: parse_reset_credit_items(&line)?,
                 });
             }
             "progress" => {

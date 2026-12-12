@@ -1,4 +1,4 @@
-//! Official Cursor dashboard usage (CrossUsage v1.6.1), independent of transcript estimates.
+//! Official Cursor dashboard usage, independent of transcript estimates.
 mod cache;
 mod metrics;
 use super::host_api::{FilesystemOperation, FilesystemPolicy};
@@ -24,12 +24,19 @@ const REFRESH_KEY: &str = "cursorAuth/refreshToken";
 const CACHE_TTL_MS: i64 = 45 * 60 * 1000;
 const EVENTS_BACKFILL_BUDGET: Duration = Duration::from_secs(20);
 const MTD_ERROR: &str = "Cursor MTD export unavailable (sign in via Cursor or try again later)";
+const ENCRYPTED_AUTH_PREFIX: &str = "cursor-safe-storage:";
 
 #[derive(Clone, Copy)]
 enum Query {
     Mtd,
     Stats,
     Daily,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum UsageSource {
+    Events,
+    Csv,
 }
 #[derive(Clone)]
 struct Endpoints {
@@ -38,7 +45,7 @@ struct Endpoints {
     refresh: String,
 }
 #[derive(Clone)]
-struct Backend {
+pub(super) struct Backend {
     roots: Vec<PathBuf>,
     custom_db: Option<PathBuf>,
     cache_dir: PathBuf,
@@ -104,6 +111,9 @@ fn read_auth(path: &Path) -> Result<Auth> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .context("Failed to open Cursor auth database")?;
     read_auth_from(&conn)
+}
+fn is_encrypted_token(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().starts_with(ENCRYPTED_AUTH_PREFIX))
 }
 impl Backend {
     fn native(app_data: &Path, policy: FilesystemPolicy) -> Self {
@@ -346,7 +356,7 @@ impl Backend {
         since: &str,
         until: &str,
         cached: &mut CachedDays,
-    ) -> Result<Vec<Row>> {
+    ) -> Result<(Vec<Row>, bool)> {
         let client = self.client(self.timeout.min(Duration::from_secs(15)))?;
         let cookie = cookie(access)?;
         let mut day = date(until)?;
@@ -354,6 +364,7 @@ impl Backend {
         let now = Local::now();
         let today = now.date_naive();
         let yesterday = today - chrono::Duration::days(1);
+        let mut refreshed_today = false;
         let started = Instant::now();
         loop {
             let key = day.format("%Y-%m-%d").to_string();
@@ -378,6 +389,7 @@ impl Backend {
                     );
                     cached.dirty = true;
                 } else if let Ok(rows) = self.fetch_event_day(&client, &cookie, &key, start, end) {
+                    refreshed_today |= day == today;
                     cached.days.insert(
                         key,
                         cache::CachedDay {
@@ -410,7 +422,7 @@ impl Backend {
             }
             day = day.succ_opt().context("Cursor date range overflow")?;
         }
-        metrics::price_events(rows)
+        Ok((metrics::price_events(rows)?, refreshed_today))
     }
     fn csv(&self, access: &str, since: &str, until: &str) -> Result<Vec<Row>> {
         let url = format!(
@@ -440,21 +452,36 @@ impl Backend {
             .map_err(|_| anyhow!("Failed to read Cursor CSV export"))?;
         parse_usage_csv(&text, since, until)
     }
-    fn rows(&self, query: Query, plugin: &str, since: &str, until: &str) -> Result<Vec<Row>> {
+    fn rows(
+        &self,
+        query: Query,
+        plugin: &str,
+        since: &str,
+        until: &str,
+    ) -> Result<(Vec<Row>, Option<UsageSource>)> {
         ensure!(
             !matches!(self.policy, FilesystemPolicy::Sandbox { .. }),
             "Cursor remote SQLite bridge is disabled in sandbox"
         );
-        let path=self.resolve_db(plugin)?.with_context(||format!("Cursor state.vscdb not found for {plugin}. Install Cursor or Cursor Nightly and sign in."))?;
+        let path = self.resolve_db(plugin)?.with_context(|| {
+            format!(
+                "Cursor state.vscdb not found for {plugin}. Install Cursor or Cursor Nightly and sign in."
+            )
+        })?;
         // Resolve aliases once so refresh and post-request validation stay on
         // the selected physical source even if an application changes a symlink.
         let path = fs::canonicalize(path).context("Failed to resolve Cursor auth database")?;
         let mut auth = read_auth(&path)?;
+        ensure!(
+            !is_encrypted_token(auth.access.as_deref())
+                && !is_encrypted_token(auth.refresh.as_deref()),
+            "Cursor auth is encrypted at rest; use Cursor app or agent login"
+        );
         let mut identity = self.identity(plugin, &path, &auth)?;
         if matches!(query, Query::Mtd)
-            && let Some(rows) = self.load_cache("mtd", &identity, since, until)?
+            && let Some((rows, source)) = self.load_cache("mtd", &identity, since, until)?
         {
-            return Ok(rows);
+            return Ok((rows, source));
         }
         let expired = auth
             .access
@@ -470,41 +497,89 @@ impl Backend {
             .access
             .as_deref()
             .context("No usable Cursor access token. Open Cursor and sign in again.")?;
-        let mut days = self.load_days(&identity)?;
-        let csv_cache = self.load_cache("csv", &identity, since, until)?;
+        self.fetch_rows(query, &identity, access, since, until, || {
+            ensure!(
+                read_auth(&path)? == auth,
+                "Cursor account changed during usage request"
+            );
+            Ok(())
+        })
+    }
+
+    // The shipped callers already selected and, if necessary, renewed their login.
+    // Never reselect from SQLite, refresh again or reuse a different session's rows.
+    fn selected_rows(
+        &self,
+        query: Query,
+        plugin: &str,
+        access: &str,
+        since: &str,
+        until: &str,
+    ) -> Result<(Vec<Row>, Option<UsageSource>)> {
+        ensure!(
+            !is_encrypted_token(Some(access)),
+            "Cursor access token is encrypted"
+        );
+        subject(access)?;
+        let identity = hash(&[b"selected", plugin.as_bytes(), access.as_bytes()]);
+        if matches!(query, Query::Mtd)
+            && let Some(cached) = self.load_cache("mtd", &identity, since, until)?
+        {
+            return Ok(cached);
+        }
+        self.fetch_rows(query, &identity, access, since, until, || Ok(()))
+    }
+
+    fn fetch_rows(
+        &self,
+        query: Query,
+        identity: &str,
+        access: &str,
+        since: &str,
+        until: &str,
+        validate_login: impl FnOnce() -> Result<()>,
+    ) -> Result<(Vec<Row>, Option<UsageSource>)> {
+        let mut days = self.load_days(identity)?;
+        let csv_cache = self.load_cache("csv", identity, since, until)?;
         let mut new_csv = false;
-        let rows_result = match self.events(access, since, until, &mut days) {
-            Ok(rows) => Ok(rows),
+        let result = match self.events(access, since, until, &mut days) {
+            // A previous partial day can supply an estimate during an outage, but
+            // must not start another 45-minute cache period for the month.
+            Ok((rows, refreshed_today)) => Ok((rows, UsageSource::Events, refreshed_today)),
             Err(_) => match csv_cache {
-                Some(rows) => Ok(rows),
+                Some((rows, _)) => Ok((rows, UsageSource::Csv, true)),
                 None => {
                     new_csv = true;
                     self.csv(access, since, until)
+                        .map(|rows| (rows, UsageSource::Csv, true))
                 }
             },
         };
-        // Never publish old-account results under a newly selected login.
-        ensure!(
-            read_auth(&path)? == auth,
-            "Cursor account changed during usage request"
-        );
+        validate_login()?;
+        // A failed fallback does not invalidate the event days already completed.
         if days.dirty {
             self.save_days(&days)?;
         }
-        let rows = rows_result?;
+        let (rows, source, cache_month) = result?;
         if new_csv {
-            self.save_cache("csv", &identity, since, until, &rows)?;
+            self.save_cache("csv", identity, since, until, &rows, source)?;
         }
-        if matches!(query, Query::Mtd) {
-            self.save_cache("mtd", &identity, since, until, &rows)?;
+        if matches!(query, Query::Mtd) && cache_month {
+            self.save_cache("mtd", identity, since, until, &rows, source)?;
         }
-        Ok(rows)
+        Ok((rows, Some(source)))
     }
-    fn query(&self, query: Query, default_plugin: &str, raw: &str) -> Value {
+    fn query(
+        &self,
+        query: Query,
+        default_plugin: &str,
+        raw: &str,
+        selected: Option<&str>,
+    ) -> Value {
         if matches!(self.policy, FilesystemPolicy::Sandbox { .. }) {
             return json!({"status":"error","message":"Cursor remote SQLite bridge is disabled in sandbox"});
         }
-        match self.query_inner(query, default_plugin, raw) {
+        match self.query_inner(query, default_plugin, raw, selected) {
             Ok(data) => json!({"status":"ok","data":data}),
             Err(error) => {
                 // No response bodies, paths, SQLite values, or reqwest URLs can expose credentials.
@@ -517,7 +592,13 @@ impl Backend {
             }
         }
     }
-    fn query_inner(&self, query: Query, default_plugin: &str, raw: &str) -> Result<Value> {
+    fn query_inner(
+        &self,
+        query: Query,
+        default_plugin: &str,
+        raw: &str,
+        selected: Option<&str>,
+    ) -> Result<Value> {
         let opts: Value =
             serde_json::from_str(raw).map_err(|_| anyhow!("Invalid Cursor export options"))?;
         let obj = opts
@@ -568,14 +649,66 @@ impl Backend {
         date(&since)?;
         date(&until)?;
         ensure!(since <= until, "--since must be on or before --until");
-        render(
-            query,
-            &self.rows(query, plugin, &since, &until)?,
-            &since,
-            &until,
-            &group,
-        )
+        let (rows, source) = match selected {
+            Some(access) => self.selected_rows(query, default_plugin, access, &since, &until)?,
+            None => self.rows(query, plugin, &since, &until)?,
+        };
+        let mut data = render(query, &rows, &since, &until, &group)?;
+        if !matches!(query, Query::Stats)
+            && let Some(source) = source
+        {
+            data["source"] = json!(source);
+        }
+        Ok(data)
     }
+}
+
+pub(super) fn is_shipped(plugin: &str, source: &str) -> bool {
+    match plugin {
+        "cursor" => source == include_str!("../../vendor/crossusage/plugins/cursor/plugin.js"),
+        "cursor-nightly" => {
+            source == include_str!("../../vendor/crossusage/plugins/cursor-nightly/plugin.js")
+        }
+        _ => false,
+    }
+}
+
+// Keep both entry points private to this evaluation. A caller-owned context without
+// a native backend must not fall through to another login on a missing binding.
+pub(super) fn eval_shipped<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+    script: &str,
+    backend: Option<Backend>,
+) -> rquickjs::Result<()> {
+    let init: Function = ctx.eval(format!(
+        "(function(__cursorDaily, __cursorMtd) {{\n{script}\n}})"
+    ))?;
+    let Some(backend) = backend else {
+        return init.call(((), ()));
+    };
+    let id = plugin.to_owned();
+    let daily = backend.clone();
+    let query_daily = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, access: String, since: String, until: String| {
+            let options = json!({"since":since,"until":until});
+            ctx.json_parse(
+                daily
+                    .query(Query::Daily, &id, &options.to_string(), Some(&access))
+                    .to_string(),
+            )
+        },
+    )?;
+    let id = plugin.to_owned();
+    let query_mtd = Function::new(ctx.clone(), move |ctx: Ctx<'js>, access: String| {
+        ctx.json_parse(
+            backend
+                .query(Query::Mtd, &id, "{}", Some(&access))
+                .to_string(),
+        )
+    })?;
+    init.call((query_daily, query_mtd))
 }
 
 pub(super) fn inject<'js>(
@@ -584,8 +717,10 @@ pub(super) fn inject<'js>(
     plugin: &str,
     app_data: &Path,
     policy: FilesystemPolicy,
-) -> rquickjs::Result<()> {
-    inject_with_backend(ctx, host, plugin, Backend::native(app_data, policy))
+) -> rquickjs::Result<Backend> {
+    let backend = Backend::native(app_data, policy);
+    inject_with_backend(ctx, host, plugin, backend.clone())?;
+    Ok(backend)
 }
 fn inject_with_backend<'js>(
     ctx: &Ctx<'js>,
@@ -638,7 +773,7 @@ fn inject_with_backend<'js>(
                             .transpose()?
                             .unwrap_or_else(|| "{}".into()),
                     };
-                    ctx.json_parse(backend.query(query, &plugin, &raw).to_string())
+                    ctx.json_parse(backend.query(query, &plugin, &raw, None).to_string())
                 },
             )?,
         )?;

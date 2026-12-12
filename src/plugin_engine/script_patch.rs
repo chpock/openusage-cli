@@ -61,20 +61,37 @@ struct CompiledPatch {
 }
 
 pub fn transform_plugin_script(
-    _plugin_id: &str,
+    plugin_id: &str,
     source: &str,
     override_source: Option<&str>,
 ) -> Result<TransformResult, String> {
-    let Some(override_source) = override_source else {
-        return Ok(TransformResult {
-            script: source.to_string(),
-            patched_functions: vec![],
-            callback_names: vec![],
-        });
+    // Match the shipped caller, not arbitrary custom scripts using the same ID.
+    // This policy must run even if no override directory exists.
+    let builtin = match plugin_id {
+        "jetbrains-ai-assistant"
+            if source
+                == include_str!(
+                    "../../vendor/crossusage/plugins/jetbrains-ai-assistant/plugin.js"
+                ) =>
+        {
+            Some(include_str!("script_patch/jetbrains_local.js"))
+        }
+        _ if super::cursor_remote::is_shipped(plugin_id, source) => {
+            Some(include_str!("script_patch/cursor_login.js"))
+        }
+        _ => None,
     };
-
     let cm: Lrc<SourceMap> = Default::default();
-    let Some(patch_specs) = extract_patch_specs(&cm, override_source)? else {
+    let mut specs = extract_patch_specs(&cm, override_source.unwrap_or_default())?;
+    if let Some(builtin) = builtin {
+        let local = extract_patch_specs(&cm, builtin)?
+            .ok_or_else(|| format!("missing built-in {plugin_id} source policy"))?;
+        match &mut specs {
+            Some(external) => external.expressions.extend(local.expressions),
+            None => specs = Some(local),
+        }
+    }
+    let Some(patch_specs) = specs else {
         return Ok(TransformResult {
             script: source.to_string(),
             patched_functions: vec![],

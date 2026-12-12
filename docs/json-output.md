@@ -24,7 +24,7 @@ The formats below are implemented in the Rust runtime. Support for an output
 shape does not establish that every provider can produce it: native data sources,
 authentication and provider compatibility require separate validation. Integration
 and compatibility status are recorded in the
-[CrossUsage v1.6.1 report](crossusage-updates/v1.6.1.md).
+[CrossUsage v1.7.0 report](crossusage-updates/v1.7.0.md).
 
 | Feature | Availability |
 | --- | --- |
@@ -32,7 +32,7 @@ and compatibility status are recorded in the
 | Progress formats `percent`, `dollars`, `count` | Implemented |
 | CLI state wrapper, plugin metadata, configuration, health, HTTP error/control responses | Implemented |
 | Per-account `warning` | Implemented |
-| `text.modelBreakdown`, `statusDot`, `expiryTooltip`, `resetCreditExpiries` | Implemented |
+| `text.modelBreakdown`, `statusDot`, `expiryTooltip`, `resetCreditExpiries`, `resetCreditItems` | Implemented |
 | `progress.sessionStartSignal` | Implemented |
 | `barChart` | Implemented |
 | Progress format `currency` | Implemented |
@@ -357,6 +357,7 @@ text. These strings do not introduce HTML rendering requirements.
 | `statusDot` | string | Optional | Provider severity hint; known values are `normal`, `warning`, `critical` |
 | `expiryTooltip` | string | Optional | Human-readable expiry description |
 | `resetCreditExpiries` | array of timestamp strings | Optional | Expiration instants for available reset credits |
+| `resetCreditItems` | array of reset-credit item objects | Optional | Provider-supplied metadata about individual reset credits; not an action request |
 
 Currently supported line example:
 
@@ -385,8 +386,14 @@ still display text; it does not replace the snapshot's `account` identity.
 | `percent` | number | Always | Plugin-provided percentage share for the breakdown |
 
 Percentages are not recomputed by the host and need not sum to exactly 100 after
-rounding. Token rows are not necessarily provider billing totals. A missing
-`costUsd` means unknown, not free usage. Token counters are integers; consumers
+rounding or when only the top models are shown.
+For OpenRouter activity the bundled override uses each model's share of unrounded
+spend, or its share of tokens if there was no spend in that window.
+A positive share can accompany a cost rounded to zero.
+
+Token rows are not necessarily provider billing totals.
+A missing `costUsd` alone does not establish whether usage was free.
+Token counters are integers; consumers
 that need exact large values should use parsers that preserve integers beyond
 JavaScript's exact-number range.
 
@@ -437,9 +444,50 @@ removing the text metric or other valid metadata. This differs from
   "subtitle": null,
   "statusDot": "warning",
   "expiryTooltip": "Two reset credits expire soon",
-  "resetCreditExpiries": ["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z"]
+  "resetCreditExpiries": ["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z"],
+  "resetCreditItems": [
+    {
+      "expiresAt": "2026-10-25T00:00:00Z",
+      "kind": "session",
+      "claimId": "grant-7",
+      "usable": true,
+      "confirmDetail": "Refills your session limit now. This can't be undone."
+    },
+    {
+      "expiresAt": "2026-11-01T00:00:00Z",
+      "kind": "weekly",
+      "resetType": "WEEK",
+      "grantType": "BONUS",
+      "usable": false,
+      "confirmDetail": "Refills your weekly limit now. This can't be undone."
+    }
+  ]
 }
 ```
+
+A reset-credit item has the following fields:
+
+| Property | Type | Presence | Meaning |
+| --- | --- | --- | --- |
+| `expiresAt` | timestamp string | Always | Expiration instant for this item |
+| `kind` | string | Optional | Provider category, e.g. `session`, `weekly`, `full` or `fable` |
+| `claimId` | string | Optional | Opaque provider record identifier; metadata only |
+| `resetType` | string | Optional | Provider-defined reset category |
+| `grantType` | string | Optional | Provider-defined grant category |
+| `usable` | boolean | Optional | Provider's current usability annotation, not permission to perform an action |
+| `confirmDetail` | string | Optional | Provider-supplied explanatory text |
+
+The host trims `expiresAt` and requires a timezone-qualified RFC3339 instant.
+It drops an item with a missing or invalid timestamp without removing the line or other valid items.
+Optional strings are trimmed and omitted when empty, null or not strings.
+Unrecognized `kind` strings are preserved.
+`usable` is omitted when null or not a boolean.
+If `resetCreditItems` is absent, not an array, or contains no valid items, the public property is omitted.
+
+Item order and `resetCreditExpiries` are independent provider output. Do not pair
+them by array index or infer a count from item length. These fields only describe
+reset credits. The probe and its CLI/HTTP output do not invoke a claim operation;
+`claimId` and `usable` do not provide an action endpoint or authorization.
 
 ### Progress line
 
@@ -750,8 +798,9 @@ label/URL entries, and retains only `http://` or `https://` URLs. No network req
 or authorization check is implied by a link being present.
 
 Consumers should use the MIME type in `iconUrl`, not assume all icons are SVG.
-The current loader still labels all icons as SVG; correct PNG MIME handling is
-pending in the compatibility update. Upstream manifest version, entry path,
+The loader selects `image/png`, `image/jpeg` or `image/webp` for `.png`,
+`.jpg`/`.jpeg` or `.webp` files, ignoring case, and `image/svg+xml` otherwise.
+Upstream manifest version, entry path,
 raw `icon` filename, `primaryOrder` and JavaScript account/discovery internals
 are not serialized metadata fields.
 

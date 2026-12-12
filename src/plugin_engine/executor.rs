@@ -7,6 +7,7 @@ use crate::config::AuthSource;
 use crate::plugin_engine::host_api;
 use crate::plugin_engine::manifest::LoadedPlugin;
 use crate::plugin_engine::override_lifecycle::{self, JsError, LifecycleStage};
+use crate::plugin_engine::process_io::HelperJobs;
 use crate::plugin_engine::runtime::{self, AccountRef, ProbeResult, ValidatedDescriptor};
 use crate::restart_watcher::FileSubscription;
 use rquickjs::{Context, Ctx, Object, Persistent, Runtime, Value};
@@ -231,6 +232,7 @@ pub struct PluginExecutor {
     command_tx: mpsc::Sender<Command>,
     failure_rx: watch::Receiver<Option<ExecutorFailure>>,
     status: Arc<AtomicU8>,
+    helpers: HelperJobs,
 }
 
 impl PluginExecutor {
@@ -247,7 +249,7 @@ impl PluginExecutor {
                 let mut receiver = command_rx;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     let mut worker = Worker::new(config);
-                    if startup_tx.send(Ok(())).is_err() {
+                    if startup_tx.send(Ok(HelperJobs::current())).is_err() {
                         return;
                     }
                     worker.run(&mut receiver, &worker_status);
@@ -272,12 +274,13 @@ impl PluginExecutor {
             })?;
 
         match startup_rx.recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(helpers)) => {
                 drop(thread);
                 Ok(Self {
                     command_tx,
                     failure_rx,
                     status,
+                    helpers,
                 })
             }
             Ok(Err(message)) => {
@@ -309,7 +312,7 @@ impl PluginExecutor {
             })
             .await
             .map_err(|_| self.channel_error())?;
-        reply_rx.await.map_err(|_| self.channel_error())?
+        self.receive_reply(reply_rx).await
     }
 
     /// Snapshot actual owner-thread counters and current QuickJS heap totals.
@@ -319,7 +322,7 @@ impl PluginExecutor {
             .send(Command::Stats { reply: reply_tx })
             .await
             .map_err(|_| self.channel_error())?;
-        reply_rx.await.map_err(|_| self.channel_error())?
+        self.receive_reply(reply_rx).await
     }
 
     /// Close the owner, disposing all runtimes on that thread before acknowledging.
@@ -329,12 +332,31 @@ impl PluginExecutor {
             .send(Command::Close { reply: reply_tx })
             .await
             .map_err(|_| self.channel_error())?;
-        reply_rx.await.map_err(|_| self.channel_error())?
+        self.receive_reply(reply_rx).await
+    }
+
+    pub(crate) fn terminate_helpers(&self) {
+        self.helpers.terminate();
     }
 
     /// Independent terminal worker notification; it does not depend on another refresh call.
     pub fn failure_receiver(&self) -> watch::Receiver<Option<ExecutorFailure>> {
         self.failure_rx.clone()
+    }
+
+    async fn receive_reply<T>(
+        &self,
+        reply: oneshot::Receiver<Result<T, ExecutorError>>,
+    ) -> Result<T, ExecutorError> {
+        match reply.await {
+            Ok(result) => result,
+            Err(_) => {
+                // Unwinding drops the in-flight reply before catch_unwind publishes
+                // the panic. Only the owner can publish a failure or drop the sender.
+                let _ = self.failure_rx.clone().changed().await;
+                Err(self.channel_error())
+            }
+        }
     }
 
     fn channel_error(&self) -> ExecutorError {
@@ -461,8 +483,8 @@ impl Worker {
                     let _ = reply.send(Ok(snapshot_stats(&self.providers)));
                 }
                 Command::Close { reply } => {
-                    receiver.close();
                     status.store(1, Ordering::Release);
+                    receiver.close();
                     while let Ok(command) = receiver.try_recv() {
                         reject_command(command, ExecutorError::Closed);
                     }
@@ -1242,7 +1264,7 @@ fn initialize_instance(
         .as_ref()
         .and_then(|sandbox| sandbox.now_ms.clone());
     let mut init_result = context.with(|ctx| {
-        let claustrum = host_api::inject_host_api_for_executor(
+        let host_api::HostBindings { claustrum, cursor } = host_api::inject_host_api_for_executor(
             &ctx,
             &plugin_id,
             &config.app_data_dir,
@@ -1271,13 +1293,14 @@ fn initialize_instance(
                 Ok(())
             }
         };
-        let lifecycle = override_lifecycle::run_lifecycle(
+        let lifecycle = override_lifecycle::run_with_host(
             &ctx,
             &plugin_id,
             &plugin.entry_script,
             override_source,
             Some(&before_plugin),
             None,
+            Some(cursor),
         )
         .map_err(|error| {
             let sandbox_hook_error = match &error {
@@ -1723,4 +1746,43 @@ fn snapshot_stats(providers: &HashMap<String, ProviderSession>) -> ExecutorStats
         snapshot.providers.insert(provider_id.clone(), stats);
     }
     snapshot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Waker};
+
+    #[tokio::test]
+    async fn dropped_reply_waits_for_the_actual_owner_outcome() {
+        for panicked in [true, false] {
+            let (command_tx, mut commands) = mpsc::channel(1);
+            let (failure_tx, failure_rx) = watch::channel(None);
+            let executor = PluginExecutor {
+                command_tx,
+                failure_rx,
+                status: Arc::new(AtomicU8::new(0)),
+                helpers: HelperJobs::default(),
+            };
+            let mut request = std::pin::pin!(executor.stats());
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            // Unwinding drops the current reply before the owner reports its outcome.
+            drop(commands.try_recv().unwrap());
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            let reason = if panicked {
+                executor.status.store(2, Ordering::Release);
+                failure_tx.send_replace(Some(ExecutorFailure::WorkerPanicked));
+                ExecutorFailure::WorkerPanicked
+            } else {
+                ExecutorFailure::UnexpectedOwnerExit
+            };
+            drop(failure_tx);
+            drop(commands);
+            assert_eq!(
+                request.await.unwrap_err(),
+                ExecutorError::WorkerFailed(reason)
+            );
+        }
+    }
 }

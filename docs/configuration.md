@@ -98,6 +98,21 @@ openusage-cli query --use-daemon=false \
 When a query uses a running daemon, it uses and reports that daemon's policy;
 query CLI flags do not change the daemon's account selection.
 
+### Upgrading to CrossUsage v1.7.0
+
+The bundled set no longer includes `antigravity-cli` or `antigravity-ide`.
+Remove those keys from `enabled_auth_sources` before starting the new daemon or
+running a local query, even if the plugins are disabled.
+To use the remaining provider, choose an explicit policy for `antigravity`,
+taking any existing entry for that ID into account.
+The CLI does not merge, rewrite or alias old settings.
+
+Also check `enabled_plugins` masks and scripts that select providers by ID.
+A mask matching only retired IDs can leave no enabled plugins.
+The display names Grok Build and Grok Build Nightly retain the IDs `cursor`
+and `cursor-nightly`; `grok` is a separate provider.
+See the [update report](crossusage-updates/v1.7.0.md) for source changes.
+
 ## Proxy configuration
 
 Proxy settings apply to outgoing plugin HTTP requests.

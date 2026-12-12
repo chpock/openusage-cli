@@ -116,6 +116,75 @@ fn pi_discovery_is_separate_from_native_and_opencode_on_all_four_providers() {
 }
 
 #[test]
+fn local_log_metrics_use_real_readers_without_external_fallback() {
+    let Some(paths) =
+        hermetic::enter("local_log_metrics_use_real_readers_without_external_fallback")
+    else {
+        return;
+    };
+    native(&paths);
+    write(&paths, AUTH, &auth().to_string());
+    write(&paths, PI_AUTH, &pi_auth().to_string());
+    let timestamp = chrono::Utc::now().to_rfc3339();
+    for (id, file, event, total, scans) in [
+        (
+            "claude",
+            ".claude/projects/test/a.jsonl",
+            json!({
+                "timestamp":timestamp, "requestId":"r-a", "version":"1.0.0", "costUSD":1.25,
+                "message":{"id":"a", "model":"claude-sonnet-4-20250514", "usage":{"input_tokens":100,"output_tokens":50}}
+            }),
+            "150 tokens",
+            1,
+        ),
+        (
+            "codex",
+            ".codex/sessions/a.jsonl",
+            json!({
+                "type":"event_msg", "timestamp":timestamp, "payload":{"type":"token_count", "model":"gpt-5.6-sol",
+                    "info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":30,"reasoning_output_tokens":10,"total_tokens":140}}}
+            }),
+            "140 tokens",
+            2,
+        ),
+    ] {
+        for populated in [false, true] {
+            if populated {
+                write(&paths, file, &format!("{event}\n"));
+            }
+            let (outputs, observed) = probe(&paths, id, json!({}));
+            assert_eq!(outputs.len(), 3, "{id}: {outputs:?}");
+            let status = if populated { "ok" } else { "no_data" };
+            assert_eq!(
+                observed["localUsage"],
+                json!(vec![json!([id, status]); scans])
+            );
+            assert_eq!(observed["writes"], json!([]));
+            for out in &outputs {
+                let origin = out["account"]["origin"].as_str().unwrap();
+                let _ = line(out, "Session");
+                // Codex retains the existing physical-log projection for OpenCode.
+                if populated && (origin == "native" || (id == "codex" && origin == "opencode")) {
+                    let value = line(out, "Last 30 Days")["value"].as_str().unwrap();
+                    assert!(value.ends_with(total), "{id} {origin}: {value}");
+                    if id == "claude" {
+                        assert_eq!(value, "$1.25 · 150 tokens");
+                    }
+                } else {
+                    assert!(
+                        out["lines"].as_array().unwrap().iter().all(|l| !matches!(
+                            l["label"].as_str(),
+                            Some("Today" | "Yesterday" | "Last 30 Days" | "Usage Trend")
+                        )),
+                        "{id} {origin}: {out}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn pi_account_lists_route_active_and_inactive_credentials_independently() {
     use openusage_cli::config::AuthSource;
 
@@ -662,6 +731,10 @@ fn pi_copilot_uses_github_refresh_not_inference_access_and_rejects_enterprise() 
     ) else {
         return;
     };
+    // The Pi credential must remain bound to public GitHub even when native Copilot
+    // is configured for an Enterprise Cloud tenant.
+    // SAFETY: this mutation occurs only in the isolated hermetic child process.
+    unsafe { std::env::set_var("GH_HOST", "acme.ghe.com") };
     let mut doc = pi_auth();
     write(&paths, PI_AUTH, &doc.to_string());
     let (outputs, observed) = probe(&paths, "copilot", json!({}));
@@ -670,6 +743,10 @@ fn pi_copilot_uses_github_refresh_not_inference_access_and_rejects_enterprise() 
     assert_eq!(
         observed["requests"][0]["headers"]["Authorization"],
         "token pi-copilot"
+    );
+    assert_eq!(
+        observed["requests"][0]["url"],
+        "https://api.github.com/copilot_internal/user"
     );
     assert_eq!(observed["writes"], json!([]));
     doc["github-copilot"]["enterpriseUrl"] = json!("enterprise.example");
@@ -680,6 +757,59 @@ fn pi_copilot_uses_github_refresh_not_inference_access_and_rejects_enterprise() 
         observed["requests"],
         json!([]),
         "enterprise credentials must not go to public GitHub"
+    );
+}
+
+#[test]
+fn pi_opencode_go_api_key_keeps_its_typed_route_and_ignores_native_env() {
+    use openusage_cli::config::AuthSource;
+
+    let Some(paths) =
+        hermetic::enter("pi_opencode_go_api_key_keeps_its_typed_route_and_ignores_native_env")
+    else {
+        return;
+    };
+    // SAFETY: this mutation occurs only in the isolated hermetic child process.
+    unsafe { std::env::set_var("OPENCODE_API_KEY", "native-env-key") };
+    write(
+        &paths,
+        PI_AUTH,
+        &json!({"opencode-go":{"type":"api_key","key":"pi-go-key"}}).to_string(),
+    );
+    let pi_auth_before = fs::read(paths.root.join(PI_AUTH)).unwrap();
+    let (outputs, observed) =
+        credential_fixture::probe_with_sources(&paths, "opencode-go", json!({}), &[AuthSource::Pi]);
+
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert_eq!(outputs[0]["account"]["origin"], "pi");
+    assert_eq!(outputs[0]["account"]["id"], "pi-0");
+    assert_eq!(line(&outputs[0], "Session")["used"], 63.0);
+    assert_eq!(observed["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        observed["requests"][0]["url"],
+        "https://opencode.ai/zen/go/v1/usage"
+    );
+    assert_eq!(
+        observed["requests"][0]["headers"]["Authorization"],
+        "Bearer pi-go-key"
+    );
+    assert_eq!(observed["writes"], json!([]));
+    assert_eq!(fs::read(paths.root.join(PI_AUTH)).unwrap(), pi_auth_before);
+    assert!(
+        observed["subscriptions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(format!("~/{PI_AUTH}")))
+    );
+    assert!(
+        observed["collectedSubscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |subscription| subscription["path"] == json!(paths.root.join(PI_AUTH))
+                    && subscription["existed"] == true
+            )
     );
 }
 

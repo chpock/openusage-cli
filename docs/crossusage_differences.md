@@ -21,6 +21,30 @@ Upstream runs in desktop/Tauri contexts where the app process may not inherit th
 
 For predictability and safety, `openusage-cli` treats the daemon process environment as the only source of truth.
 
+`GH_HOST` is available through `host.env.get` only to `copilot` and
+`OPENCODE_API_KEY` only to `opencode-go`.
+These native login options do not change the credential source or destination
+of accounts selected from Pi or OpenCode by first-party overrides.
+This is a restriction of the JavaScript bridge, not an OS sandbox for custom code.
+
+## JetBrains quota sources
+
+The bundled `jetbrains-ai-assistant` probe can query a running IDE on
+`127.0.0.1` and read local quota XML, Junie session data and IDE logs.
+Its authenticated `/rpc` request bypasses proxies, including `ALL_PROXY`,
+and cannot follow redirects.
+An unavailable IDE does not suppress a valid local quota.
+
+The host removes the cloud lookup from the exact bundled script before
+execution, even without a `plugin-overrides` directory.
+That probe neither reads Junie cloud credentials from disk or the keyring nor
+refreshes OAuth tokens or sends license-acceptance headers.
+A separate [error-handler correction](upstream-plugin-workarounds.md#cu-008-jetbrains-local-fallback)
+keeps failed local reads nonfatal.
+Keep the binary and its plugin snapshot together: the adaptation matches the
+bundled script, not an arbitrary replacement sharing its ID.
+Custom scripts and overrides are trusted code, not confined by this policy.
+
 ## Provider file monitoring
 
 - **Upstream CrossUsage behavior**: the plugin API does not include a file
@@ -101,9 +125,9 @@ cross-process compare-and-set guarantee. Live desktop keyring interoperability
 is distinct from controlled encrypted-wire validation. See the
 [update report](crossusage-updates/v1.6.1.md) for verified coverage and limits.
 
-Native callers must preserve their successful read selector during refresh. The
-[Antigravity CLI correction](upstream-plugin-workarounds.md#cu-004-antigravity-cli-refresh-destination)
-repairs that caller without weakening the generic selector contract.
+Native callers must preserve their successful read selector during refresh.
+The [former Antigravity CLI correction](upstream-plugin-workarounds.md#cu-004-antigravity-cli-refresh-destination)
+retired with the old caller; `antigravity` does not perform that keychain write.
 
 ## Chromium cookie sources
 
@@ -141,17 +165,73 @@ estimates are not billed-token measurements.
 Native backends retain source-specific cache rules and bind authenticated cache
 entries to the effective source/login. Cursor defaults installation selection
 from the actual manifest ID rather than requiring upstream GUI account fields.
-Existing explicit helper options remain supported. Fireworks does not install
-firectl; temporary credentials are private and finite helper jobs are reaped.
-The [update report](crossusage-updates/v1.6.1.md) records the verified synthetic
+Existing explicit helper options remain supported.
+Fireworks uses an installed `firectl` and private temporary credentials.
+The [v1.6.1 update report](crossusage-updates/v1.6.1.md) records the verified synthetic
 paths and remaining interoperability limits. Browser/credential, SQLite and
 external-helper sandbox denials are not evidence of positive backend behavior.
 
+### Cursor spend
+
+The bundled `cursor` and `cursor-nightly` scripts use the same access token for
+quota, daily spend and month-to-date spend, including after a successful retry.
+Only Stable can fall back to the CLI login when desktop and keyring credentials
+are unavailable.
+The plugin ignores encrypted desktop token fields and does not write to the CLI file.
+
+The host evaluates the two exact shipped scripts inside a function, even without
+an override directory.
+The export callbacks are local to that function, not global names available to
+subsequently evaluated overrides.
+They do not select or refresh credentials a second time.
+The public `cursorUsageExport` options do not accept a token to select a login.
+The private cache key includes the plugin ID and a digest derived from the access
+token, not the token itself.
+A token change can require fetching spend again.
+Keep the executable and plugin scripts from the same build.
+
+Event costs are estimates at API rates (`≈`); billing CSV costs are on-demand charges.
+New range cache entries preserve this distinction.
+A legacy month total without source metadata is not assigned a guessed source.
+If today's event request fails, the last estimate for today can still contribute
+to the current response, but it does not start a new 45-minute month cache period.
+The next month request retries.
+An existing valid month entry keeps its original expiry.
+Missing days can still trigger the usual CSV fallback.
+The [rolling window correction](upstream-plugin-workarounds.md#cu-009-cursor-spend-window)
+requires the bundled overrides and does not shorten the underlying export.
+
+### Antigravity quota helper
+
+Only `antigravity` receives `host.agy.usage()`.
+Running the command is separate from finding an already-running local server.
+For an `agy` server the plugin supplies an empty marker list, but both the pinned
+Linux host and this CLI require a matching marker.
+That discovery path returns no server; it does not prevent the command from running.
+
+On Linux the host tries installed executables in absolute process `PATH`
+directories, then `/usr/local/bin`, `~/.local/bin` and `~/.antigravity/bin`.
+It does not install software or invoke a shell to locate it.
+A failed version check or an unsupported usage command allows another candidate;
+a sign-in or quota request failure does not.
+
+The host runs only `agy --version` (3 seconds, 64 KiB) and `agy usage --json`
+(15 seconds, 4 MiB).
+These are per-command limits on execution and combined stdout and stderr.
+Helper diagnostics report a status, not raw output.
+The host passes its selected proxy settings to both commands through the environment.
+The filesystem sandbox disables execution.
+As with other installed helpers, use a trusted executable and search path:
+the host does not sandbox the program or control its internal network behavior.
+
 ## Probe scope and diagnostics
 
-The host remains probe-only. Upstream's GUI account store, historical usage
-persistence, post-probe ingestion and state-changing plugin actions are not
-exposed. There is no successful no-op API claiming those features exist.
+The host remains probe-only.
+Upstream's GUI account store, historical usage persistence, post-probe ingestion
+and state-changing plugin actions are not exposed.
+This includes the GUI-only Perplexity credential source and redeeming reset credits.
+[Reset metadata](json-output.md) reports inventory, not authorization to spend it.
+There is no successful no-op API claiming those features exist.
 
 Unlike the pinned upstream host, `openusage-cli` retains an initialized JavaScript
 runtime/context for each account for the lifetime of its daemon or local query
@@ -215,10 +295,30 @@ owner failures. After refresh acquires serialization, its owned task completes
 execution, subscriptions and cache publication even if its caller is cancelled.
 Each completed provider is published before the next provider starts. Stop closes
 refresh admission and releases HTTP refresh waiters; HTTP and accepted-refresh
-draining share a five-second deadline. On expiry, process exit or reexec may
-interrupt unfinished plugin work, OAuth renewal or credential writes. This adds
-no atomic credential-persistence guarantee. Config, plugin and override changes still require the existing
-full-process restart path; without restart watching they require manual restart.
+draining share a five-second deadline.
+On expiry, process exit or reexec may interrupt unfinished plugin work, OAuth
+renewal or credential writes. This adds no atomic credential-persistence guarantee.
+Config, plugin and override changes still require the existing full-process
+restart path; without restart watching they require manual restart.
+
+On Linux the executor runs each `agy`, `firectl` or `ccusage` command in its
+own process group and stops remaining group members even on normal completion.
+The runner must retain the group leader's exit status until it signals the group.
+With `SIGCHLD` explicitly ignored or `SA_NOCLDWAIT` set, Linux can discard that
+status and reuse the group number before cleanup.
+In that case the runner logs an error once and refuses to launch these commands.
+It does not change signal settings for the process.
+Launch the CLI with the default `SIGCHLD` disposition to use these helpers.
+
+After the drain, before exit or self-restart, the daemon blocks further helper
+launches and signals any active group with `SIGKILL`.
+It allows up to 250 ms after signalling to collect the direct child's exit status
+so a self-restart does not inherit a zombie.
+It then removes the private workspace of the current Fireworks export, including
+its temporary key. A timeout is logged and does not skip workspace cleanup.
+The five-second drain is not a deadline for process creation or filesystem I/O.
+The daemon does not scan for other processes or temporary directories.
+Cleanup does not cover abrupt process death or descendants that leave the group.
 
 Our existing per-operation timeouts remain in force rather than adopting
 upstream's aggregate probe deadline. Helper-local budgets do not imply a total
@@ -226,12 +326,27 @@ probe bound, and compatibility-fallback discovery has no new aggregate timeout. 
 JavaScript jobs has no job-count or time limit; a self-replenishing queue can
 block the owning thread just as an infinite synchronous loop can.
 
-Diagnostic copies redact known cookie pairs, Devin tokens, plaintext email,
-account paths/query parameters and identity fields in addition to the previous
-secret patterns. Real HTTP payloads are unchanged. The established partial
-redaction convention is retained; it is not a guarantee that every arbitrary
-secret representation can be recognized. No live credentials were used to
-validate these patterns.
+Request URL logs mask known account and organization path segments and
+sensitive query parameters separately, without modifying the request.
+They hide nonempty URL fragments, which are not sent to the server.
+HTTP response previews at `INFO` mask known path, cookie, token and email
+patterns and string values for a fixed list of sensitive keys.
+For a complete JSON object or array, masks operate on each decoded string
+without altering field boundaries, order or duplicate keys.
+The host truncates the preview after masking the visible values.
+The plugin receives the original response text.
+
+Masks can show the first and last four characters of longer values.
+The host fully hides a matched compound path or cookie value when punctuation
+could join separate identifiers.
+Body text is not subject to the request URL's query-parameter rules.
+Malformed JSON and arbitrary text get pattern-based masks only.
+Neither form guarantees detection of arbitrary secrets.
+
+The host also shortens the bundled Copilot billing warning because it repeats
+an organization name outside the URL.
+This rule depends on the warning prefix in the shipped plugin.
+No live credentials were used to validate these patterns.
 
 ### HTTP 429 response headers
 
@@ -297,7 +412,13 @@ No aggregate SQL/probe deadline is introduced.
 
 ## ccusage compatibility
 
-The host uses `ccusage@20.0.2` provider namespaces for Claude, Codex, Amp, Kimi,
+No bundled v1.7.0 probe invokes `host.ccusage`.
+Claude and Codex query native log readers without launching a package manager
+when local usage data is missing.
+The upstream desktop history collectors are not part of this CLI.
+
+For callers of the retained SDK method, the host uses `ccusage@20.0.2`
+provider namespaces for Claude, Codex, Amp, Kimi,
 Copilot and OpenCode (`opencode-go` aliases OpenCode). Unsupported providers do
 not silently scan Claude. Only Claude/Codex retry legacy 18.0.11 commands after a
 non-timeout failure; the runner priority remains bunx, pnpm, yarn, npm, then npx.
@@ -308,7 +429,7 @@ candidate produces `no_runner` before a package query. Availability timeout
 continues discovery, while query timeout stops fallback. The existing 15 seconds
 apply per invocation, not globally across candidates or an entire probe.
 
-PATH enrichment follows upstream's literal `.nvm/alias/default` version-directory
+PATH enrichment retains literal `.nvm/alias/default` version-directory
 expansion, not general NVM alias/selector resolution. Alias files must be regular,
 valid UTF-8 and at most 4096 bytes; the trimmed token permits ASCII letters,
 digits and `-._`. Missing, unreadable or invalid input adds no directory. Shell

@@ -1,6 +1,6 @@
 globalThis.__openusage_ast_patch = {
   functions: [
-    { target: "loadAuthKey", with: "patchLoadAuthKey", mode: "wrap" },
+    { target: "loadAuthCredential", with: "patchLoadAuthCredential", mode: "wrap" },
   ],
 };
 
@@ -11,7 +11,7 @@ globalThis.__openusage_function_overrides = {
   ],
 };
 
-var patchLoadAuthKey = (function () {
+var patchLoadAuthCredential = (function () {
   var AUTH_PATH = "~/.pi/agent/auth.json";
   var route;
 
@@ -62,9 +62,14 @@ var patchLoadAuthKey = (function () {
     return key;
   }
 
-  globalThis.patchDiscoverAccounts = function (ctx, original) {
+  function patchDiscoverAccounts(ctx, original) {
     var accounts = original ? original(ctx) : [
-      { id: "default", origin: "native", preparationRef: nativePreparationRef("default"), errorPolicy: "hide-if-other-account" },
+      {
+        id: "default",
+        origin: "native",
+        preparationRef: nativePreparationRef("default"),
+        errorPolicy: "hide-if-other-account",
+      },
     ];
     if (original && Array.isArray(accounts)) {
       for (var nativeIndex = 0; nativeIndex < accounts.length; nativeIndex++) {
@@ -81,9 +86,9 @@ var patchLoadAuthKey = (function () {
       accounts.push({ id: "pi-0", origin: "pi", name: "Pi", preparationRef: "pi:opencode-go" });
     }
     return accounts;
-  };
+  }
 
-  globalThis.patchPrepareAccount = function (ctx, descriptor) {
+  function patchPrepareAccount(ctx, descriptor) {
     if (!isObject(descriptor) || typeof descriptor.id !== "string" || !descriptor.id) {
       throw "Invalid account preparation descriptor.";
     }
@@ -100,15 +105,25 @@ var patchLoadAuthKey = (function () {
     if (key === undefined) throw "Pi OpenCode Go credentials are no longer available.";
     route.key = key;
     return Object.assign({}, descriptor);
-  };
+  }
+
+  function patchLoadAuthCredential(original, ctx) {
+    var account = ctx && ctx.account;
+    if (account && account.id === "default") {
+      return original(ctx);
+    }
+    if (!account || account.id !== "pi-0") {
+      throw "Account has no valid OpenCode Go credential route.";
+    }
+    if (route && route.error) throw route.error;
+    if (!route || typeof route.key !== "string" || !route.key) {
+      throw "Pi OpenCode Go credentials are no longer available.";
+    }
+    return { token: route.key, kind: "apiKey", orgId: null };
+  }
 
   globalThis.__openusage_ctx.host.fs.subscribeFile(AUTH_PATH);
-
-  return function (original, ctx) {
-    if (ctx.account.id === "default") return original(ctx);
-    if (route.error) throw route.error;
-    return route.key;
-  };
+  globalThis.patchDiscoverAccounts = patchDiscoverAccounts;
+  globalThis.patchPrepareAccount = patchPrepareAccount;
+  return patchLoadAuthCredential;
 })();
-var patchDiscoverAccounts = globalThis.patchDiscoverAccounts;
-var patchPrepareAccount = globalThis.patchPrepareAccount;

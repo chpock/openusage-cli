@@ -51,7 +51,16 @@ const METRICS: &str = r##"
             {model: "a", tokens: 75000, costUsd: 1, percent: 75},
             {model: "b", tokens: 25000, percent: 25}
         ], statusDot: "warning", expiryTooltip: "Two credits expire soon",
-        resetCreditExpiries: ["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z"]}),
+        resetCreditExpiries: ["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z"],
+        resetCreditItems: [
+            {expiresAt: "2026-10-25T00:00:00Z", kind: "session", claimId: "grant-1",
+                usable: true, confirmDetail: "Refills your session limit."},
+            {expiresAt: "2026-10-26T03:00:00+03:00", kind: "weekly", resetType: "WEEK",
+                grantType: "BONUS", usable: false},
+            {expiresAt: "2026-10-27T00:00:00Z", kind: "full"},
+            {expiresAt: "2026-10-28T00:00:00Z", kind: "fable"},
+            null, {expiresAt: "bad", kind: "session"}
+        ]}),
         ctx.line.progress({label: "Session", used: 0, limit: 100,
             format: {kind: "percent"}, sessionStartSignal: "missingResetDate"}),
         ctx.line.progress({label: "Spend", used: 12.5, limit: 100,
@@ -73,7 +82,14 @@ fn expected_lines() -> Value {
          "modelBreakdown":[{"model":"a", "tokens":75000, "costUsd":1.0, "percent":75.0},
                            {"model":"b", "tokens":25000, "percent":25.0}],
          "statusDot":"warning", "expiryTooltip":"Two credits expire soon",
-         "resetCreditExpiries":["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z"]},
+         "resetCreditExpiries":["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z"],
+         "resetCreditItems":[
+           {"expiresAt":"2026-10-25T00:00:00Z", "kind":"session", "claimId":"grant-1",
+            "usable":true, "confirmDetail":"Refills your session limit."},
+           {"expiresAt":"2026-10-26T03:00:00+03:00", "kind":"weekly", "resetType":"WEEK",
+            "grantType":"BONUS", "usable":false},
+           {"expiresAt":"2026-10-27T00:00:00Z", "kind":"full"},
+           {"expiresAt":"2026-10-28T00:00:00Z", "kind":"fable"}]},
         {"type":"progress", "label":"Session", "used":0.0, "limit":100.0,
          "format":{"kind":"percent"}, "resetsAt":null, "periodDurationMs":null, "color":null,
          "sessionStartSignal":"missingResetDate"},
@@ -294,9 +310,21 @@ fn output_contract_optional_metadata_normalization() {
             {model:" ",tokens:100,percent:100}],
         resetCreditExpiries:[" 2026-10-25T00:00:00Z ", "bad", 42, "", null,
             "2026-10-25T00:00:00Z", "2026-10-25T03:00:00+03:00", "2026-10-25T00:00:00"],
-        statusDot:"futureSeverity", expiryTooltip:"Credits"}),
+        resetCreditItems:[
+            {expiresAt:" 2026-10-25T00:00:00Z ",kind:" session ",claimId:" grant-1 ",
+                resetType:42,grantType:" ",usable:"yes",confirmDetail:5},
+            null,
+            {expiresAt:"2026-10-26T03:00:00+03:00",kind:" weekly ",usable:false,confirmDetail:" helpful "},
+            {expiresAt:"2026-10-25T00:00:00",kind:"session"},
+            {expiresAt:"2026-10-25T00:00:00Z",kind:" "},
+            {expiresAt:"2026-10-25T00:00:00Z",kind:"unknown"},
+            {expiresAt:"2026-10-27T00:00:00Z",usable:false},
+            {expiresAt:"2026-10-28T00:00:00Z",kind:42,grantType:"BONUS"},
+            {kind:"weekly"}, 42
+        ], statusDot:"futureSeverity", expiryTooltip:"Credits"}),
         ctx.line.text({label:"Invalid",value:"still valid", modelBreakdown:[],
-            resetCreditExpiries:["bad", "2026-10-25", "2026-10-25T00:00:00"]}),
+            resetCreditExpiries:["bad", "2026-10-25", "2026-10-25T00:00:00"],
+            resetCreditItems:"not-an-array"}),
         ctx.line.progress({label:"Session",used:0,limit:100,format:{kind:"percent"},sessionStartSignal:"zeroUsage"})]};"#,
     );
     assert!(output.get("warning").is_none());
@@ -306,6 +334,14 @@ fn output_contract_optional_metadata_normalization() {
         "subtitle":null, "modelBreakdown":[{"model":"fraction", "tokens":3, "percent":12.5},
             {"model":"negative", "tokens":0, "percent":0.0}, {"model":"missing", "tokens":0, "percent":0.0}],
         "resetCreditExpiries":["2026-10-25T00:00:00Z", "2026-10-25T00:00:00Z", "2026-10-25T03:00:00+03:00"],
+        "resetCreditItems":[
+            {"expiresAt":"2026-10-25T00:00:00Z", "kind":"session", "claimId":"grant-1"},
+            {"expiresAt":"2026-10-26T03:00:00+03:00", "kind":"weekly", "usable":false,
+             "confirmDetail":"helpful"},
+            {"expiresAt":"2026-10-25T00:00:00Z"},
+            {"expiresAt":"2026-10-25T00:00:00Z","kind":"unknown"},
+            {"expiresAt":"2026-10-27T00:00:00Z","usable":false},
+            {"expiresAt":"2026-10-28T00:00:00Z","grantType":"BONUS"}],
         "statusDot":"futureSeverity", "expiryTooltip":"Credits"})
     );
     assert_eq!(

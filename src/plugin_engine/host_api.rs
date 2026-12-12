@@ -18,7 +18,7 @@ use std::process::Stdio;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-const WHITELISTED_ENV_VARS: [&str; 29] = [
+const WHITELISTED_ENV_VARS: [&str; 31] = [
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -48,6 +48,8 @@ const WHITELISTED_ENV_VARS: [&str; 29] = [
     "FIREWORKS_API_KEY",
     "OPENROUTER_API_KEY",
     "OPENROUTER_KEY",
+    "GH_HOST",
+    "OPENCODE_API_KEY",
 ];
 
 #[cfg(any(test, not(target_os = "linux")))]
@@ -159,11 +161,14 @@ fn resolve_env_value(name: &str) -> Option<String> {
     read_env_from_process(name)
 }
 
+const FULL_MASK_MAX_CHARS: usize = 12;
+const REDACTED: &str = "[REDACTED]";
+
 /// Redact sensitive value to first4...last4 format (UTF-8 safe)
 fn redact_value(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 12 {
-        "[REDACTED]".to_string()
+    if chars.len() <= FULL_MASK_MAX_CHARS {
+        REDACTED.to_owned()
     } else {
         let first4: String = chars.iter().take(4).collect();
         let last4: String = chars
@@ -178,16 +183,61 @@ fn redact_value(value: &str) -> String {
     }
 }
 
-/// Redact sensitive query parameters in URL
+fn account_segments(
+    text: &str,
+    delimiters: fn(char) -> bool,
+) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    // A segment can be both an ID and the marker for the next segment.
+    // Detect both markers in the original text before replacing either ID.
+    text.match_indices('/').filter_map(move |(index, _)| {
+        let rest = &text[index + 1..];
+        let value = ["orgs/", "organizations/", "accounts/"]
+            .into_iter()
+            .find_map(|prefix| rest.strip_prefix(prefix))?;
+        let len = value.find(delimiters).unwrap_or(value.len());
+        let start = text.len() - value.len();
+        (len > 0).then_some(start..start + len)
+    })
+}
+
+fn url_path_end(ch: char) -> bool {
+    matches!(ch, '/' | '?' | '#')
+}
+
+fn text_path_end(ch: char) -> bool {
+    url_path_end(ch) || ch.is_whitespace() || matches!(ch, '"' | '<' | '>')
+}
+
+fn mask_account_segments(text: &str, delimiters: fn(char) -> bool) -> std::borrow::Cow<'_, str> {
+    let mut segments = account_segments(text, delimiters).peekable();
+    if segments.peek().is_none() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut result = String::new();
+    let mut end = 0;
+    for span in segments {
+        result.push_str(&text[end..span.start]);
+        let segment = &text[span.clone()];
+        // A partial mask can expose a whole short component of a compound
+        // value or the prefix of an email that would no longer be matched.
+        if segment.contains(['&', ';', ',', '\'', '@']) {
+            result.push_str(REDACTED);
+        } else {
+            result.push_str(&redact_value(segment));
+        }
+        end = span.end;
+    }
+    result.push_str(&text[end..]);
+    std::borrow::Cow::Owned(result)
+}
+
 fn redact_url(url: &str) -> String {
-    static ACCOUNT_PATH_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
-    let account_path_re = ACCOUNT_PATH_RE.get_or_init(|| {
-        regex_lite::Regex::new(r"(?P<prefix>/accounts/)(?P<value>[^/?#]+)")
-            .expect("valid account path regex")
-    });
-    let url = account_path_re.replace_all(url, |caps: &regex_lite::Captures| {
-        format!("{}{}", &caps["prefix"], redact_value(&caps["value"]))
-    });
+    // Fragments are not sent with the HTTP request.
+    let (url, fragment) = match url.split_once('#') {
+        Some((target, "")) => (target, "#"),
+        Some((target, _)) => (target, "#[REDACTED]"),
+        None => (url, ""),
+    };
     let sensitive_params = [
         "key",
         "api_key",
@@ -214,30 +264,30 @@ fn redact_url(url: &str) -> String {
         "sapisid",
     ];
 
-    if let Some(query_start) = url.find('?') {
-        let (base, query) = url.split_at(query_start + 1);
-        let redacted_params: Vec<String> = query
-            .split('&')
-            .map(|param| {
-                if let Some(eq_pos) = param.find('=') {
-                    let (name, value) = param.split_at(eq_pos);
-                    let value = &value[1..]; // skip '='
-                    let name_lower = name.to_lowercase();
-                    if sensitive_params.iter().any(|s| name_lower.contains(s)) && !value.is_empty()
-                    {
-                        format!("{}={}", name, redact_value(value))
+    let Some((base, query)) = url.split_once('?') else {
+        return format!("{}{fragment}", mask_account_segments(url, url_path_end));
+    };
+    let base = mask_account_segments(base, url_path_end);
+    let redacted_params: Vec<_> = query
+        .split('&')
+        .map(|param| {
+            if let Some((name, value)) = param.split_once('=') {
+                let name_lower = name.to_lowercase();
+                if sensitive_params.iter().any(|s| name_lower.contains(s)) && !value.is_empty() {
+                    // Expanding a nested path mask before masking the whole value can
+                    // expose an edge of a parameter that was originally short.
+                    let masked = if account_segments(value, url_path_end).next().is_some() {
+                        REDACTED.to_owned()
                     } else {
-                        param.to_string()
-                    }
-                } else {
-                    param.to_string()
+                        redact_value(value)
+                    };
+                    return format!("{name}={masked}");
                 }
-            })
-            .collect();
-        format!("{}{}", base, redacted_params.join("&"))
-    } else {
-        url.to_string()
-    }
+            }
+            mask_account_segments(param, url_path_end).into_owned()
+        })
+        .collect();
+    format!("{base}?{}{fragment}", redacted_params.join("&"))
 }
 
 fn redact_provider_credentials(text: &str) -> String {
@@ -254,10 +304,39 @@ fn redact_provider_credentials(text: &str) -> String {
             .expect("valid Devin session token regex")
     });
     let text = cookie_pair_re.replace_all(text, |caps: &regex_lite::Captures| {
-        format!("{}={}", &caps[1], redact_value(&caps[2]))
+        let value = &caps[2];
+        // An ampersand may be data or introduce another pair. Do not expose
+        // either edge of that compound value or a cookie containing an account path.
+        let masked =
+            if value.contains('&') || account_segments(value, text_path_end).next().is_some() {
+                REDACTED.to_owned()
+            } else {
+                redact_value(value)
+            };
+        format!("{}={masked}", &caps[1])
     });
-    devin_session_re
+    let text =
+        devin_session_re.replace_all(&text, |caps: &regex_lite::Captures| redact_value(&caps[0]));
+    // Compact encrypted sessions can have an empty key segment and five parts.
+    static SESSION_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    SESSION_RE
+        .get_or_init(|| {
+            regex_lite::Regex::new(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+){1,3}")
+                .expect("valid compact session regex")
+        })
         .replace_all(&text, |caps: &regex_lite::Captures| redact_value(&caps[0]))
+        .into_owned()
+}
+
+fn redact_api_keys(text: &str) -> String {
+    // A key pattern can start inside a longer value. Never consume a JSON delimiter.
+    static API_KEY_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    API_KEY_RE
+        .get_or_init(|| {
+            regex_lite::Regex::new(r"(?:sk-|pk-|api_|key_|secret_)[A-Za-z0-9_-]{12,}")
+                .expect("valid API key regex")
+        })
+        .replace_all(text, |caps: &regex_lite::Captures| redact_value(&caps[0]))
         .into_owned()
 }
 
@@ -272,92 +351,155 @@ fn redact_text_emails(text: &str) -> String {
         .into_owned()
 }
 
-/// Redact sensitive patterns in response body for logging
+const BODY_PREVIEW_LIMIT: usize = 500;
+const SENSITIVE_KEYS: &[&str] = &[
+    "name",
+    "password",
+    "token",
+    "access_token",
+    "refresh_token",
+    "secret",
+    "api_key",
+    "apiKey",
+    "authorization",
+    "bearer",
+    "credential",
+    "session_token",
+    "sessionToken",
+    "auth_token",
+    "authToken",
+    "id_token",
+    "idToken",
+    "accessToken",
+    "refreshToken",
+    "user_id",
+    "userId",
+    "account_id",
+    "accountId",
+    "team_id",
+    "teamId",
+    "org_id",
+    "orgId",
+    "account_display_name",
+    "accountDisplayName",
+    "payment_id",
+    "paymentId",
+    "profile_arn",
+    "profileArn",
+    "email",
+    "login",
+    "analytics_tracking_id",
+    "username",
+    "rpc_token",
+    "simpleToken",
+    "uuid",
+];
+
+fn redact_response_text(text: &str) -> String {
+    static PATH_RE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let paths = PATH_RE.get_or_init(|| {
+        regex_lite::Regex::new(r#"/(?:Users|home|opt|private|var|tmp|Applications)/[^\s"')]+"#)
+            .expect("valid filesystem path regex")
+    });
+    let text = redact_provider_credentials(text);
+    let text = redact_text_emails(&redact_api_keys(&mask_account_segments(
+        &text,
+        text_path_end,
+    )));
+    paths.replace_all(&text, "[PATH]").into_owned()
+}
+
+fn redact_sensitive_field(value: &str) -> String {
+    // Expanding a nested mask must never make a short field eligible for visible edges.
+    if value.chars().nth(FULL_MASK_MAX_CHARS).is_none() {
+        return redact_value(value);
+    }
+    // Otherwise the visible suffix can contain an entire short login or cookie.
+    let value = redact_provider_credentials(value);
+    redact_value(&mask_account_segments(&value, text_path_end))
+}
+
+fn mask_text_fields(text: &str) -> String {
+    static KEY: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static VALUE: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let keys = KEY.get_or_init(|| {
+        let keys = SENSITIVE_KEYS.join("|");
+        regex_lite::Regex::new(&format!(r#""({keys})"\s*:\s*"#)).expect("valid sensitive key regex")
+    });
+    let literal = VALUE.get_or_init(|| {
+        regex_lite::Regex::new(r#"^"(?:[^"\\]|\\.)+""#).expect("valid JSON string regex")
+    });
+    // A malformed value can end on the next key's opening quote. Match keys
+    // independently of values so consuming that quote never suppresses a key.
+    let mut result = String::new();
+    let mut end = 0;
+    for key in keys.captures_iter(text) {
+        let matched = key.get(0).unwrap();
+        let start = matched.end();
+        let Some(value) = literal.find(&text[start..]) else {
+            continue;
+        };
+        if matched.start() >= end {
+            result.push_str(&text[end..matched.start()]);
+            result.push_str(&format!(r#""{}": "#, &key[1]));
+        } else {
+            result.push_str(&text[end..start]);
+        }
+        let masked = serde_json::from_str::<String>(value.as_str())
+            .map(|value| redact_sensitive_field(&value))
+            .unwrap_or_else(|_| REDACTED.to_owned());
+        result.push_str(&serde_json::Value::String(masked).to_string());
+        end = start + value.end();
+    }
+    result.push_str(&text[end..]);
+    result
+}
+
+/// Mask enough complete values to cover the HTTP log preview before truncation.
 fn redact_body(body: &str) -> String {
-    let mut result = redact_provider_credentials(body);
+    // A plain-text error can start with brackets and contain unmatched quotes
+    // before a sensitive JSON fragment. Validate without building a value tree.
+    if !body.trim_start().starts_with(['{', '['])
+        || serde_json::from_str::<serde::de::IgnoredAny>(body).is_err()
+    {
+        return redact_response_text(&mask_text_fields(body));
+    }
 
-    // Redact JWTs (eyJ... pattern with dots)
-    let jwt_pattern =
-        regex_lite::Regex::new(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+").unwrap();
-    result = jwt_pattern
-        .replace_all(&result, |caps: &regex_lite::Captures| {
-            redact_value(&caps[0])
-        })
-        .to_string();
-
-    // Redact common API key patterns (sk-xxx, pk-xxx, api_xxx, etc.)
-    let api_key_pattern =
-        regex_lite::Regex::new(r#"["']?(sk-|pk-|api_|key_|secret_)[A-Za-z0-9_-]{12,}["']?"#)
-            .unwrap();
-    result = api_key_pattern
-        .replace_all(&result, |caps: &regex_lite::Captures| {
-            let key = caps[0].trim_matches(|c| c == '"' || c == '\'');
-            redact_value(key)
-        })
-        .to_string();
-
-    // Redact JSON values for sensitive keys
-    let sensitive_keys = [
-        "name",
-        "password",
-        "token",
-        "access_token",
-        "refresh_token",
-        "secret",
-        "api_key",
-        "apiKey",
-        "authorization",
-        "bearer",
-        "credential",
-        "session_token",
-        "sessionToken",
-        "auth_token",
-        "authToken",
-        "id_token",
-        "idToken",
-        "accessToken",
-        "refreshToken",
-        "user_id",
-        "userId",
-        "account_id",
-        "accountId",
-        "team_id",
-        "teamId",
-        "org_id",
-        "orgId",
-        "account_display_name",
-        "accountDisplayName",
-        "payment_id",
-        "paymentId",
-        "profile_arn",
-        "profileArn",
-        "email",
-        "login",
-        "analytics_tracking_id",
-        "uuid",
-    ];
-    for key in sensitive_keys {
-        // Match "key": "value" or "key":"value"
-        let pattern = format!(r#""{}":\s*"([^"]+)""#, key);
-        if let Ok(re) = regex_lite::Regex::new(&pattern) {
-            result = re
-                .replace_all(&result, |caps: &regex_lite::Captures| {
-                    let value = &caps[1];
-                    format!("\"{}\": \"{}\"", key, redact_value(value))
-                })
-                .to_string();
+    // Keep delimiters out of text matches: consuming the backslash of an escaped
+    // quote can expose the rest of a field. Walking literals rather than a map
+    // preserves duplicate keys, order and number spellings in the preview.
+    static STRING: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let strings = STRING.get_or_init(|| {
+        regex_lite::Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("valid JSON string regex")
+    });
+    let mut preview = String::with_capacity(body.len().min(BODY_PREVIEW_LIMIT));
+    let mut end = 0;
+    let mut sensitive_key = false;
+    for token in strings.find_iter(body) {
+        let gap = &body[end..token.start()];
+        let sensitive = sensitive_key && gap.trim() == ":";
+        if sensitive {
+            preview.push_str(": ");
+        } else {
+            preview.push_str(gap);
+        }
+        let value = serde_json::from_str::<String>(token.as_str())
+            .unwrap_or_else(|_| "[REDACTED]".to_owned());
+        sensitive_key = SENSITIVE_KEYS.contains(&value.as_str());
+        let masked = if sensitive && !value.is_empty() {
+            redact_sensitive_field(&value)
+        } else {
+            redact_response_text(&value)
+        };
+        preview.push_str(&serde_json::Value::String(masked).to_string());
+        end = token.end();
+        // Only stop at a complete, already masked token beyond the visible prefix.
+        if preview.len() > BODY_PREVIEW_LIMIT {
+            return preview;
         }
     }
-
-    // Handle JSON fields first so addresses retain the existing partial-redaction form.
-    result = redact_text_emails(&result);
-    if let Ok(path_re) =
-        regex_lite::Regex::new(r#"(/(?:Users|home|opt|private|var|tmp|Applications)/[^\s"')]+)"#)
-    {
-        result = path_re.replace_all(&result, "[PATH]").to_string();
-    }
-
-    result
+    preview.push_str(&body[end..]);
+    preview
 }
 
 /// Format reqwest error with detailed context for better debugging.
@@ -407,22 +549,11 @@ fn format_http_error(e: &reqwest::Error, url: &str) -> String {
 
 /// Lightweight redaction for log messages.
 pub(crate) fn redact_log_message(msg: &str) -> String {
-    let mut result = redact_text_emails(&redact_provider_credentials(msg));
-    if let Ok(jwt_re) = regex_lite::Regex::new(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-    {
-        result = jwt_re
-            .replace_all(&result, |caps: &regex_lite::Captures| {
-                redact_value(&caps[0])
-            })
-            .to_string();
+    // The caller repeats the raw organization next to the transport error.
+    if msg.starts_with("copilot org billing failed for ") {
+        return "copilot org billing failed".to_owned();
     }
-    if let Ok(api_re) = regex_lite::Regex::new(r#"(sk-|pk-|api_|key_|secret_)[A-Za-z0-9_-]{12,}"#) {
-        result = api_re
-            .replace_all(&result, |caps: &regex_lite::Captures| {
-                redact_value(&caps[0])
-            })
-            .to_string();
-    }
+    let mut result = redact_api_keys(&redact_text_emails(&redact_provider_credentials(msg)));
     if let Ok(account_re) = regex_lite::Regex::new(r#"(account=)([^,\s]+)"#) {
         result = account_re
             .replace_all(&result, |caps: &regex_lite::Captures| {
@@ -571,6 +702,11 @@ pub(crate) fn inject_host_api_in_sandbox<'js>(
     .map(|_| ())
 }
 
+pub(super) struct HostBindings {
+    pub claustrum: Option<super::claustrum_host::ContextState>,
+    pub cursor: super::cursor_remote::Backend,
+}
+
 pub(super) fn inject_host_api_for_executor<'js>(
     ctx: &Ctx<'js>,
     plugin_id: &str,
@@ -579,7 +715,7 @@ pub(super) fn inject_host_api_for_executor<'js>(
     subscription_collector: Arc<std::sync::Mutex<Vec<crate::restart_watcher::FileSubscription>>>,
     sandbox_root: Option<&Path>,
     now_ms: Option<super::executor::UnixMillisClock>,
-) -> rquickjs::Result<Option<super::claustrum_host::ContextState>> {
+) -> rquickjs::Result<HostBindings> {
     let policy = match sandbox_root {
         Some(root) => FilesystemPolicy::sandbox(root)
             .map_err(|err| Exception::throw_message(ctx, &err.to_string()))?,
@@ -604,7 +740,7 @@ fn inject_host_api_with_filesystem_policy<'js>(
     subscription_collector: Arc<std::sync::Mutex<Vec<crate::restart_watcher::FileSubscription>>>,
     filesystem_policy: FilesystemPolicy,
     now_ms: Option<super::executor::UnixMillisClock>,
-) -> rquickjs::Result<Option<super::claustrum_host::ContextState>> {
+) -> rquickjs::Result<HostBindings> {
     let globals = ctx.globals();
     let probe_ctx = Object::new(ctx.clone())?;
 
@@ -645,7 +781,7 @@ fn inject_host_api_with_filesystem_policy<'js>(
     let claustrum =
         super::claustrum_host::inject(ctx, &host, plugin_id, filesystem_policy.clone())?;
     inject_local_logs(ctx, &host, filesystem_policy.clone())?;
-    super::cursor_remote::inject(
+    let cursor = super::cursor_remote::inject(
         ctx,
         &host,
         plugin_id,
@@ -653,6 +789,9 @@ fn inject_host_api_with_filesystem_policy<'js>(
         filesystem_policy.clone(),
     )?;
     super::fireworks::inject(ctx, &host, sandboxed)?;
+    if plugin_id == "antigravity" {
+        inject_agy(ctx, &host, sandboxed, agy_runner_candidates)?;
+    }
     if !sandboxed {
         inject_keychain(ctx, &host, plugin_id)?;
         inject_ls(ctx, &host, plugin_id)?;
@@ -667,7 +806,7 @@ fn inject_host_api_with_filesystem_policy<'js>(
     probe_ctx.set("host", host)?;
     globals.set("__openusage_ctx", probe_ctx)?;
 
-    Ok(claustrum)
+    Ok(HostBindings { claustrum, cursor })
 }
 
 fn inject_time<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> rquickjs::Result<()> {
@@ -1215,12 +1354,25 @@ fn inject_crypto<'js>(ctx: &Ctx<'js>, host: &Object<'js>) -> rquickjs::Result<()
     Ok(())
 }
 
-fn inject_env<'js>(ctx: &Ctx<'js>, host: &Object<'js>, _plugin_id: &str) -> rquickjs::Result<()> {
+fn env_allowed_for_plugin(plugin_id: &str, name: &str) -> bool {
+    if !WHITELISTED_ENV_VARS.contains(&name) {
+        return false;
+    }
+
+    match name {
+        "GH_HOST" => plugin_id == "copilot",
+        "OPENCODE_API_KEY" => plugin_id == "opencode-go",
+        _ => true,
+    }
+}
+
+fn inject_env<'js>(ctx: &Ctx<'js>, host: &Object<'js>, plugin_id: &str) -> rquickjs::Result<()> {
     let env_obj = Object::new(ctx.clone())?;
+    let plugin_id = plugin_id.to_string();
     env_obj.set(
         "get",
         Function::new(ctx.clone(), move |name: String| -> Option<String> {
-            if !WHITELISTED_ENV_VARS.contains(&name.as_str()) {
+            if !env_allowed_for_plugin(&plugin_id, &name) {
                 return None;
             }
 
@@ -1337,8 +1489,15 @@ fn inject_http<'js>(ctx: &Ctx<'js>, host: &Object<'js>, plugin_id: &str) -> rqui
                     .connect_timeout(std::time::Duration::from_millis(timeout_ms))
                     .redirect(reqwest::redirect::Policy::none());
 
-                // Apply pre-resolved proxy (localhost bypass already configured)
-                if let Some(resolved) = crate::config::get_resolved_proxy() {
+                // With no explicit proxy, reqwest can still pick up ALL_PROXY.
+                // The IDE authorization header must never travel via that route.
+                if pid == "jetbrains-ai-assistant"
+                    && reqwest::Url::parse(&req.url).is_ok_and(|url| {
+                        url.host_str() == Some("127.0.0.1") && url.path() == "/rpc"
+                    })
+                {
+                    builder = builder.no_proxy();
+                } else if let Some(resolved) = crate::config::get_resolved_proxy() {
                     builder = builder.proxy(resolved.proxy.clone());
                     log::debug!("[http] proxy active");
                 } else {
@@ -1406,27 +1565,29 @@ fn inject_http<'js>(ctx: &Ctx<'js>, host: &Object<'js>, plugin_id: &str) -> rqui
                     Exception::throw_message(&ctx_inner, &error_detail)
                 })?;
 
-                // Redact BEFORE truncation to ensure sensitive values are caught while intact
-                let redacted_body = redact_body(&body);
-                let body_preview = if redacted_body.len() > 500 {
-                    // UTF-8 safe truncation: find valid char boundary at or before 500
-                    let truncated: String = redacted_body
-                        .char_indices()
-                        .take_while(|(i, _)| *i < 500)
-                        .map(|(_, c)| c)
-                        .collect();
-                    format!("{}... ({} bytes total)", truncated, body.len())
-                } else {
-                    redacted_body
-                };
-                log::info!(
-                    "[plugin:{}] HTTP {} {} -> {} | {}",
-                    pid,
-                    method_str,
-                    redacted_url,
-                    status,
-                    body_preview
-                );
+                if log::log_enabled!(log::Level::Info) {
+                    // Redact before truncation so a secret cannot straddle the preview boundary.
+                    let redacted_body = redact_body(&body);
+                    let body_preview = if redacted_body.len() > BODY_PREVIEW_LIMIT {
+                        // UTF-8 safe truncation: find valid char boundary at or before 500
+                        let truncated: String = redacted_body
+                            .char_indices()
+                            .take_while(|(i, _)| *i < BODY_PREVIEW_LIMIT)
+                            .map(|(_, c)| c)
+                            .collect();
+                        format!("{}... ({} bytes total)", truncated, body.len())
+                    } else {
+                        redacted_body
+                    };
+                    log::info!(
+                        "[plugin:{}] HTTP {} {} -> {} | {}",
+                        pid,
+                        method_str,
+                        redacted_url,
+                        status,
+                        body_preview
+                    );
+                }
 
                 let resp = HttpRespParams {
                     status,
@@ -1498,6 +1659,7 @@ pub fn inject_utils(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
                     if (opts.statusDot) line.statusDot = opts.statusDot;
                     if (opts.expiryTooltip) line.expiryTooltip = opts.expiryTooltip;
                     if (opts.resetCreditExpiries) line.resetCreditExpiries = opts.resetCreditExpiries;
+                    if (opts.resetCreditItems) line.resetCreditItems = opts.resetCreditItems;
                     return line;
                 },
                 progress: function(opts) {
@@ -2863,6 +3025,139 @@ pub fn patch_ccusage_wrapper(ctx: &rquickjs::Ctx<'_>) -> rquickjs::Result<()> {
     )
 }
 
+const AGY_VERSION_TIMEOUT_SECS: u64 = 3;
+const AGY_USAGE_TIMEOUT_SECS: u64 = 15;
+const AGY_VERSION_MAX_BYTES: usize = 64 * 1024;
+const AGY_USAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+fn agy_runner_candidates() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        // A bare command only tries the first executable in PATH, even when
+        // that installation predates the usage command. Never search the cwd.
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
+        let mut candidates: Vec<_> = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("agy"))
+            .collect();
+        candidates.push(PathBuf::from("/usr/local/bin/agy"));
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local/bin/agy"));
+            candidates.push(home.join(".antigravity/bin/agy"));
+        }
+        use std::os::unix::fs::MetadataExt;
+        let mut seen = std::collections::HashSet::new();
+        candidates.retain(|path| {
+            path.is_absolute()
+                && path
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && seen.insert((m.dev(), m.ino())))
+        });
+        candidates
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+fn classify_agy_usage_error(stderr: &str) -> &'static str {
+    let lower = stderr.to_lowercase();
+    if lower.contains(r#"unexpected argument "usage""#)
+        || lower.contains(r#"unknown command "usage""#)
+        || lower.contains("unrecognized subcommand")
+    {
+        "unsupported"
+    } else if lower.contains("please sign in to view account usage")
+        || lower.contains("not logged in")
+        || lower.contains("sign in")
+    {
+        "not_signed_in"
+    } else {
+        "runner_failed"
+    }
+}
+
+fn run_agy_usage_with_limits(
+    candidates: &[PathBuf],
+    version_timeout: std::time::Duration,
+    usage_timeout: std::time::Duration,
+    version_max_output_bytes: usize,
+    usage_max_output_bytes: usize,
+) -> serde_json::Value {
+    let proxy = crate::config::helper_proxy_environment();
+    let command = |program: &Path| {
+        let mut cmd = std::process::Command::new(program);
+        // Keep the installed CLI's login environment, but replace its proxy view
+        // completely, including when the HTTP policy suppresses inherited proxies.
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            cmd.env_remove(name).env_remove(name.to_ascii_lowercase());
+        }
+        cmd.envs(proxy.iter().cloned());
+        cmd
+    };
+    let mut status = "not_found";
+    for program in candidates {
+        let version = super::process_io::run_command_with_limit(
+            command(program).arg("--version"),
+            None,
+            version_timeout,
+            version_max_output_bytes,
+        );
+        if !version.is_ok_and(|output| output.status.success()) {
+            continue;
+        }
+        status = match super::process_io::run_command_with_limit(
+            command(program).args(["usage", "--json"]),
+            None,
+            usage_timeout,
+            usage_max_output_bytes,
+        ) {
+            Ok(output) if output.status.success() => {
+                if let Ok(data) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                    return serde_json::json!({"status":"ok","data":data});
+                }
+                "runner_failed"
+            }
+            Ok(output) => classify_agy_usage_error(&String::from_utf8_lossy(&output.stderr)),
+            Err(_) => "runner_failed",
+        };
+        log::info!("[plugin:antigravity] agy usage --json failed: {status}");
+        // Only a missing subcommand makes this an incompatible installation.
+        // Do not retry a failed quota request with a different executable.
+        if status != "unsupported" {
+            break;
+        }
+    }
+    serde_json::json!({"status":status})
+}
+
+fn inject_agy<'js>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    sandboxed: bool,
+    candidates: impl Fn() -> Vec<PathBuf> + 'static,
+) -> rquickjs::Result<()> {
+    let agy = Object::new(ctx.clone())?;
+    agy.set(
+        "usage",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            if sandboxed {
+                return ctx.json_parse(r#"{"status":"disabled_in_test_sandbox"}"#);
+            }
+            let result = run_agy_usage_with_limits(
+                &candidates(),
+                std::time::Duration::from_secs(AGY_VERSION_TIMEOUT_SECS),
+                std::time::Duration::from_secs(AGY_USAGE_TIMEOUT_SECS),
+                AGY_VERSION_MAX_BYTES,
+                AGY_USAGE_MAX_BYTES,
+            );
+            ctx.json_parse(result.to_string())
+        })?,
+    )?;
+    host.set("agy", agy)
+}
+
 #[cfg(target_os = "linux")]
 fn inject_keychain<'js>(
     ctx: &Ctx<'js>,
@@ -3532,7 +3827,7 @@ mod tests {
         ctx.with(|ctx| {
             inject_host_api_in_sandbox(
                 &ctx,
-                "test",
+                "antigravity",
                 &app_data,
                 "0.0.0-test",
                 Arc::new(Mutex::new(Vec::new())),
@@ -3548,6 +3843,7 @@ mod tests {
                         if (host.keychain !== undefined) return false;
                         if (host.ls._discoverRaw("{}") !== "null") return false;
                         if (JSON.parse(host.ccusage._queryRaw("{}")).status !== "disabled_in_test_sandbox") return false;
+                        if (host.agy.usage().status !== "disabled_in_test_sandbox") return false;
                         try { host.sqlite.query("/tmp/outside.db", "SELECT 1"); return false; } catch (_) {}
                         try { host.sqlite.exec("/tmp/outside.db", "VACUUM"); return false; } catch (_) {}
                         return true;
@@ -3756,7 +4052,11 @@ mod tests {
             let get: Function = env.get("get").expect("get");
 
             for name in WHITELISTED_ENV_VARS {
-                let expected = resolve_env_value(name);
+                let expected = if env_allowed_for_plugin("test", name) {
+                    resolve_env_value(name)
+                } else {
+                    None
+                };
                 let value: Option<String> =
                     get.call((name.to_string(),)).expect("get whitelisted var");
                 assert_eq!(value, expected, "{name} should match host env resolver");
@@ -3785,6 +4085,24 @@ mod tests {
                 "non-whitelisted vars must not be exposed from JS"
             );
         });
+    }
+
+    #[test]
+    fn env_api_scopes_provider_credentials_to_their_owner() {
+        for (plugin_id, name, allowed) in [
+            ("copilot", "GH_HOST", true),
+            ("opencode-go", "GH_HOST", false),
+            ("opencode-go", "OPENCODE_API_KEY", true),
+            ("copilot", "OPENCODE_API_KEY", false),
+            ("claude", "GH_HOST", false),
+            ("copilot", "OPENROUTER_API_KEY", true),
+        ] {
+            assert_eq!(
+                env_allowed_for_plugin(plugin_id, name),
+                allowed,
+                "{plugin_id} access to {name}"
+            );
+        }
     }
 
     #[test]
@@ -4289,8 +4607,307 @@ mod tests {
     }
 
     #[test]
+    fn redaction_masks_all_encrypted_session_segments_and_organization_paths() {
+        for redact in [redact_body, redact_log_message] {
+            for key in ["", "encryptedkey"] {
+                let session =
+                    format!("eyJhbGciOiJkaXIifQ.{key}.ivBytes.ciphertextMarker.authTagMarker");
+                let log = redact(&format!("cookie={session}; count=7"));
+                assert_eq!(log, "cookie=eyJh...rker; count=7");
+            }
+        }
+        assert_eq!(
+            redact_url(
+                "https://example.invalid/organizations/org-private-middle-1234/usage?mode=total"
+            ),
+            "https://example.invalid/organizations/org-...1234/usage?mode=total"
+        );
+    }
+
+    #[test]
+    fn copilot_billing_diagnostics_hide_org_logins_in_urls_responses_and_warnings() {
+        let org = "org-private-middle-1234";
+        let url = format!("https://api.github.com/orgs/{org}/settings/billing/usage/summary");
+        let listing = serde_json::json!([{"login":org, "url":url, "repos_url":format!("https://api.github.com/orgs/{org}/repos")}]);
+        let warning = format!("copilot org billing failed for {org}: request failed: {url}");
+        let diagnostics = [
+            redact_url(&url),
+            redact_body(&listing.to_string()),
+            redact_log_message(&warning),
+            redact_body(&format!("[{{\"login\" \t:\n\"{org}\"}}]")),
+        ];
+        assert!(
+            diagnostics.iter().all(|d| !d.contains("private-middle")),
+            "{diagnostics:?}"
+        );
+        assert!(diagnostics[0].ends_with("/settings/billing/usage/summary"));
+        assert!(diagnostics[2].contains("copilot org billing failed"));
+        let list = "https://api.github.com/user/orgs?per_page=100";
+        assert_eq!(redact_url(list), list);
+    }
+
+    #[test]
+    fn copilot_billing_diagnostics_mask_equivalent_json_spellings() {
+        let listing = r#"[{"login":"org-private-middle-1234","url":"https://api.github.com/orgs/org-private-middle-1234/repos","id":42}]"#;
+        for encoded in [
+            listing.to_owned(),
+            listing.replace("\":", "\" \t:\n"),
+            listing.replace('/', r#"\/"#),
+            listing
+                .replace('/', r#"\u002f"#)
+                .replace("login", r#"lo\u0067in"#),
+        ] {
+            let preview = redact_body(&encoded);
+            assert!(!preview.contains("private-middle"), "{preview}");
+            let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+            assert_eq!(parsed[0]["login"], "org-...1234");
+            assert_eq!(
+                parsed[0]["url"],
+                "https://api.github.com/orgs/org-...1234/repos"
+            );
+            assert_eq!(parsed[0]["id"], 42);
+        }
+    }
+
+    #[test]
+    fn response_masks_keep_adjacent_logins_private_when_one_looks_like_a_key() {
+        let listing = r#"[{"login":"desk-engineering-team"},{"login":"org-private-middle-1234"}]"#;
+        for wire in [listing.to_owned(), listing.replace("desk", r#"de\u0073k"#)] {
+            let preview = redact_body(&wire);
+            assert!(!preview.contains("private-middle"), "{preview}");
+            let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+            assert_eq!(parsed[0]["login"], "desk...team");
+            assert_eq!(parsed[1]["login"], "org-...1234");
+        }
+    }
+
+    #[test]
+    fn response_masks_do_not_consume_json_delimiters_or_skip_neighboring_tokens() {
+        let body = r#"{"name":"desk-engineering-team","token":"tok-private-middle-1234","key":"sk-1234567890abcdefghij","count":7}"#;
+        let preview = redact_body(body);
+        assert!(!preview.contains("private-middle"), "{preview}");
+        let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(parsed["name"], "desk...team");
+        assert_eq!(parsed["token"], "tok-...1234");
+        assert_eq!(parsed["key"], "sk-1...ghij");
+        assert_eq!(parsed["count"], 7);
+    }
+
+    #[test]
+    fn response_masks_keep_quoted_text_inside_its_json_field() {
+        for (text, masked) in [
+            ("/orgs/acme", "/orgs/[REDACTED]"),
+            ("SID=abc", "SID=[REDACTED]"),
+            ("/home/alice", "[PATH]"),
+        ] {
+            let body = serde_json::json!({
+                "name": format!("See \"{text}\" private-middle-1234"),
+                "note": format!("See \"{text}\" below"),
+                "token": "tok-private-middle-1234"
+            })
+            .to_string();
+            for wire in [body.replace(r#"\""#, r#"\u0022"#), body] {
+                let preview = redact_body(&wire);
+                assert!(!preview.contains("private-middle"), "{preview}");
+                let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+                assert_eq!(parsed["name"], "See ...1234");
+                assert_eq!(parsed["note"], format!("See \"{masked}\" below"));
+                assert_eq!(parsed["token"], "tok-...1234");
+            }
+        }
+    }
+
+    #[test]
+    fn response_masks_do_not_reveal_short_identifiers_at_the_end_of_a_field() {
+        for suffix in ["/orgs/acme", "SID=xy78"] {
+            let field = serde_json::json!({"name": format!("An account with {suffix}")});
+            for body in [field.to_string(), format!("error: {field}")] {
+                let preview = redact_body(&body);
+                assert!(
+                    !preview.contains("acme") && !preview.contains("xy78"),
+                    "{preview}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn redact_url_masks_a_complete_path_segment_and_keeps_query_parameters_separate() {
+        for separator in ['&', ';', ',', '\''] {
+            let url = format!(
+                "https://example.invalid/accounts/id{separator}private-middle-tail/usage?next=/orgs/acme&SID=xy78&mode=total"
+            );
+            let masked = redact_url(&url);
+            assert!(
+                masked.contains("/accounts/[REDACTED]/usage?next="),
+                "{masked}"
+            );
+            assert!(
+                masked.ends_with("/orgs/[REDACTED]&SID=[REDACTED]&mode=total"),
+                "{masked}"
+            );
+            assert!(!masked.contains("private-middle"), "{masked}");
+        }
+        let url = "https://example.invalid/?user=Bob/orgs/x&mode=total";
+        assert_eq!(
+            redact_url(url),
+            "https://example.invalid/?user=[REDACTED]&mode=total"
+        );
+    }
+
+    #[test]
+    fn response_masks_compound_paths_and_cookies_without_revealing_short_parts() {
+        for text in [
+            "https://example.invalid/?next=/orgs/acme&SID=xy78&mode=total",
+            "https://example.invalid/?SID=xy78&next=/orgs/acme",
+            "https://example.invalid/accounts/id;private-middle-tail/usage",
+            "https://example.invalid/accounts/id,private-middle-tail/usage",
+            "https://example.invalid/accounts/id&private-middle-tail/usage",
+            "https://example.invalid/accounts/id'private-middle-tail/usage",
+            "Cookie: SID=xy78&private-middle-tail; theme=light",
+            "Cookie: SID=xy78/orgs/acme; theme=light",
+            "SID=xy78&SID=zz98",
+        ] {
+            let body = serde_json::json!({"note":text,"untouched":7}).to_string();
+            for wire in [body.replace('&', r"\u0026"), body] {
+                let preview = redact_body(&wire);
+                for secret in ["acme", "xy78", "zz98", "private-middle"] {
+                    assert!(!preview.contains(secret), "{text}: {preview}");
+                }
+                assert!(preview.contains("[REDACTED]"), "{preview}");
+                let preview: serde_json::Value = serde_json::from_str(&preview).unwrap();
+                assert_eq!(preview["untouched"], 7);
+            }
+        }
+        assert_eq!(
+            redact_body("Cookie: SID=xy78&private-middle-tail; theme=light"),
+            "Cookie: SID=[REDACTED]; theme=light"
+        );
+    }
+
+    #[test]
+    fn response_masks_sensitive_fragments_after_unpaired_quotes_in_plain_text() {
+        for prefix in [r#"[ERROR] bad '"' in "#, "{error} \" ", "[] unmatched \" "] {
+            let body = format!(r#"{prefix}{{"token":"tok-private-middle-1234"}}"#);
+            assert_eq!(
+                redact_body(&body),
+                format!(r#"{prefix}{{"token": "tok-...1234"}}"#)
+            );
+        }
+    }
+
+    #[test]
+    fn redact_url_masks_consecutive_recognized_path_segments() {
+        let url = "https://example.invalid/orgs/accounts/private-middle-acct/usage?mode=total";
+        let preview = redact_url(url);
+        assert!(!preview.contains("private-middle"), "{preview}");
+        assert!(preview.ends_with("/usage?mode=total"), "{preview}");
+    }
+
+    #[test]
+    fn redact_url_does_not_log_fragment_values_with_request_parameters() {
+        for fragment in [
+            "/accounts/id&private-middle-tail/usage",
+            "?token=private-middle",
+        ] {
+            let url = format!("https://example.invalid/usage?mode=total#{fragment}");
+            let preview = redact_url(&url);
+            assert!(preview.contains("/usage?mode=total"), "{preview}");
+            assert!(!preview.contains("private-middle"), "{preview}");
+        }
+    }
+
+    #[test]
+    fn mixed_text_masks_an_intact_sensitive_field_after_a_broken_field() {
+        let body = r#"[ERROR] broken "name":"oops {"token":"tok-private-middle-1234","count":7}"#;
+        let preview = redact_body(body);
+        assert!(!preview.contains("private-middle"), "{preview}");
+        assert!(
+            preview.contains("tok-...1234") && preview.contains(r#""count":7"#),
+            "{preview}"
+        );
+    }
+
+    #[test]
+    fn response_masks_short_emails_inside_account_paths() {
+        let body = r#"{"note":"https://example.invalid/accounts/a@b.io:diagnostic-tag/usage"}"#;
+        let preview = redact_body(body);
+        assert!(!preview.contains("a@b."), "{preview}");
+        assert!(preview.contains("/usage"), "{preview}");
+    }
+
+    #[test]
+    fn response_masks_path_before_angle_bracket_diagnostics() {
+        let body = r#"{"note":"fetch <https://example.invalid/orgs/acme><status=404>"}"#;
+        let preview = redact_body(body);
+        let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(
+            parsed["note"],
+            "fetch <https://example.invalid/orgs/[REDACTED]><status=404>"
+        );
+    }
+
+    #[test]
+    fn response_masks_short_fields_before_expanding_nested_patterns() {
+        for value in [
+            "Bob /orgs/x",
+            "Abba /orgs/x",
+            "Éric /orgs/x",
+            "Bob SID=xy78",
+        ] {
+            let field = serde_json::json!({"name":value}).to_string();
+            for prefix in ["", "error: "] {
+                assert_eq!(
+                    redact_body(&format!("{prefix}{field}")),
+                    format!(r#"{prefix}{{"name": "[REDACTED]"}}"#)
+                );
+            }
+        }
+        assert_eq!(
+            redact_body(r#"{"name":"1234567890123"}"#),
+            r#"{"name": "1234...0123"}"#
+        );
+    }
+
+    #[test]
+    fn response_masks_complete_values_before_cutting_the_preview() {
+        let long_token = format!("tok-{}1234", "private-middle".repeat(100));
+        let body = serde_json::json!({"token":long_token, "visible":true});
+        let preview = redact_body(&body.to_string());
+        let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"token":"tok-...1234", "visible":true})
+        );
+    }
+
+    #[test]
+    fn response_masks_keep_json_string_boundaries_and_plain_text() {
+        let body = r#"{"z":"literal \\u002f and \"quotes\"","name":"org-\u0022private-middle\u00221234","na\u006de":"org-private-middle-5678","a":1.00}"#;
+        for wire in [body.to_owned(), body.replace(r#"\u0022"#, r#"\""#)] {
+            let preview = redact_body(&wire);
+            assert!(
+                preview.starts_with(r#"{"z":"literal \\u002f and \"quotes\""#),
+                "{preview}"
+            );
+            assert!(preview.ends_with(r#""a":1.00}"#), "{preview}");
+            assert_eq!(preview.matches(r#""name""#).count(), 2);
+            assert!(preview.contains("org-...1234") && !preview.contains("private-middle"));
+            let parsed: serde_json::Value = serde_json::from_str(&preview).unwrap();
+            assert_eq!(parsed["name"], "org-...5678");
+        }
+        assert_eq!(
+            redact_body("GET /orgs/org-private-middle-1234/repos failed"),
+            "GET /orgs/org-...1234/repos failed"
+        );
+    }
+
+    #[test]
     fn redaction_masks_new_json_identity_fields() {
         let fields = [
+            "username",
+            "rpc_token",
+            "simpleToken",
             "org_id",
             "orgId",
             "account_display_name",
@@ -4329,6 +4946,288 @@ mod tests {
         assert!(output.starts_with("https://api.example.invalid/accounts/"));
         assert!(output.ends_with("&mode=total"));
         assert!(output.contains("/usage?cookie="));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn agy_test_executable(root: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn agy_test_descendant_stopped(path: &Path) {
+        let pid: i32 = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat)
+                    if stat.rsplit_once(") ").unwrap().1.split_whitespace().next() == Some("Z") =>
+                {
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Ok(_) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "agy descendant {pid} survived helper return"
+                ),
+                Err(error) => panic!("cannot inspect agy descendant {pid}: {error}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_helper_runs_only_fixed_commands_and_returns_usage_json() {
+        let Some(paths) = crate::hermetic::enter(
+            "plugin_engine::host_api::tests::agy_helper_runs_only_fixed_commands_and_returns_usage_json",
+        ) else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let calls = root.path().join("calls");
+        let response = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#;
+        let script = format!(
+            "printf '%s\\n' \"$*\" >> '{}'; case \"$*\" in --version) printf 'agy fixture\\n' ;; 'usage --json') printf '%s' '{}' ;; *) exit 64 ;; esac",
+            calls.display(),
+            response
+        );
+        let program = agy_test_executable(root.path(), "agy", &script);
+
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let host = Object::new(ctx.clone()).unwrap();
+            let probe = Object::new(ctx.clone()).unwrap();
+            probe.set("host", host.clone()).unwrap();
+            ctx.globals().set("__openusage_ctx", probe).unwrap();
+            let broken = agy_test_executable(root.path(), "unusable", "exit 1");
+            let old = agy_test_executable(root.path(), "old", "if [ \"$1\" = --version ]; then exit 0; fi; echo 'unexpected argument \"usage\"' >&2; exit 2");
+            let candidates = vec![broken, old, program.clone()];
+            inject_agy(&ctx, &host, false, move || candidates.clone()).unwrap();
+            let result: String = ctx
+                .eval("JSON.stringify(__openusage_ctx.host.agy.usage())")
+                .unwrap();
+            let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(result["status"], "ok");
+            assert_eq!(result["data"]["status"], "SUCCESS");
+            assert_eq!(result["data"]["command"]["name"], "usage");
+        });
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            inject_host_api(
+                &ctx,
+                "mock",
+                &paths.app_data,
+                "test",
+                Arc::new(Mutex::new(Vec::new())),
+            )
+            .unwrap();
+            assert!(
+                ctx.eval::<bool, _>("__openusage_ctx.host.agy === undefined")
+                    .unwrap()
+            );
+        });
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "--version\nusage --json\n"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_helper_uses_the_selected_proxy_instead_of_inherited_values() {
+        let Some(paths) = crate::hermetic::enter(
+            "plugin_engine::host_api::tests::agy_helper_uses_the_selected_proxy_instead_of_inherited_values",
+        ) else {
+            return;
+        };
+        let config = crate::config::config_path().unwrap();
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            config,
+            "proxy:\n  enabled: true\n  url: http://selected.invalid:7890\n",
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("HTTPS_PROXY", "http://wrong.invalid");
+            std::env::set_var("no_proxy", "*");
+        }
+        let program = agy_test_executable(
+            &paths.root,
+            "agy",
+            r#"
+            for proxy in "$HTTPS_PROXY" "$https_proxy" "$HTTP_PROXY" "$http_proxy" "$ALL_PROXY" "$all_proxy"; do
+                [ "$proxy" = http://selected.invalid:7890 ] || exit 43
+            done
+            [ "$NO_PROXY" = localhost,127.0.0.1,::1 ] && [ "$no_proxy" = "$NO_PROXY" ] || exit 44
+            case "$*" in --version) echo 'agy fixture' ;; 'usage --json') echo '{}' ;; *) exit 64 ;; esac
+        "#,
+        );
+        let deadline = std::time::Duration::from_secs(1);
+        let result = run_agy_usage_with_limits(&[program], deadline, deadline, 1024, 1024);
+        assert_eq!(result["status"], "ok");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_helper_enforces_version_and_usage_output_limits() {
+        let Some(_paths) = crate::hermetic::enter(
+            "plugin_engine::host_api::tests::agy_helper_enforces_version_and_usage_output_limits",
+        ) else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        // Both successful commands write six bytes on stdout and four on stderr.
+        // In particular, usage is valid JSON even when the combined limit is exceeded.
+        let program = agy_test_executable(
+            root.path(),
+            "agy",
+            r#"
+            printf 'note' >&2
+            case "$*" in --version) printf '1.23.4' ;; 'usage --json') printf '{}    ' ;; *) exit 64 ;; esac
+        "#,
+        );
+        let deadline = std::time::Duration::from_secs(1);
+        for (version, usage, status) in [
+            (10, 10, "ok"),
+            (9, 10, "not_found"),
+            (10, 9, "runner_failed"),
+        ] {
+            let result = run_agy_usage_with_limits(
+                std::slice::from_ref(&program),
+                deadline,
+                deadline,
+                version,
+                usage,
+            );
+            assert_eq!(result["status"], status);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_failures_expose_only_fixed_statuses() {
+        let Some(paths) = crate::hermetic::enter(
+            "plugin_engine::host_api::tests::agy_failures_expose_only_fixed_statuses",
+        ) else {
+            return;
+        };
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let seen = messages.clone();
+        env_logger::Builder::new()
+            .filter_level(log::LevelFilter::Trace)
+            .format(move |_, record| {
+                seen.lock().unwrap().push(record.args().to_string());
+                Ok(())
+            })
+            .init();
+        for (response, status) in [
+            ("printf 'invalid JSON: private'", "runner_failed"),
+            ("echo 'private: sign in' >&2; exit 1", "not_signed_in"),
+            (
+                "echo 'private: unknown command \"usage\"' >&2; exit 1",
+                "unsupported",
+            ),
+            (
+                "echo 'private: unrecognized subcommand' >&2; exit 1",
+                "unsupported",
+            ),
+            ("echo 'private: unavailable' >&2; exit 1", "runner_failed"),
+        ] {
+            let program = agy_test_executable(
+                &paths.root,
+                "agy",
+                &format!("if [ \"$1\" = --version ]; then exit 0; fi; {response}"),
+            );
+            let deadline = std::time::Duration::from_secs(1);
+            let mut candidates = vec![program];
+            if status != "unsupported" {
+                candidates.push(agy_test_executable(&paths.root, "other", "echo '{}'"));
+            }
+            let actual = run_agy_usage_with_limits(&candidates, deadline, deadline, 1024, 1024);
+            assert_eq!(actual, serde_json::json!({"status": status}));
+            assert!(
+                !messages
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|msg| msg.contains("private"))
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn agy_helper_timeouts_kill_process_groups_for_both_commands() {
+        let Some(_paths) = crate::hermetic::enter(
+            "plugin_engine::host_api::tests::agy_helper_timeouts_kill_process_groups_for_both_commands",
+        ) else {
+            return;
+        };
+        let root = tempfile::tempdir().unwrap();
+        let version_leader = root.path().join("version-leader");
+        let version_descendant = root.path().join("version-descendant");
+        let version_script = format!(
+            "case \"$*\" in --version) printf '%s' \"$$\" > '{}'; /bin/sleep 60 & printf '%s' \"$!\" > '{}'; wait ;; *) exit 64 ;; esac",
+            version_leader.display(),
+            version_descendant.display()
+        );
+        let version_program = agy_test_executable(root.path(), "version-timeout", &version_script);
+        let version_result = run_agy_usage_with_limits(
+            &[version_program],
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(1),
+            1024,
+            1024,
+        );
+        assert_eq!(version_result["status"], "not_found");
+        let version_leader_pid: i32 = std::fs::read_to_string(version_leader)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(version_leader_pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        agy_test_descendant_stopped(&version_descendant);
+
+        let usage_leader = root.path().join("usage-leader");
+        let usage_descendant = root.path().join("usage-descendant");
+        let usage_script = format!(
+            "case \"$*\" in --version) printf 'agy fixture\\n' ;; 'usage --json') printf '%s' \"$$\" > '{}'; /bin/sleep 60 & printf '%s' \"$!\" > '{}'; wait ;; *) exit 64 ;; esac",
+            usage_leader.display(),
+            usage_descendant.display()
+        );
+        let usage_program = agy_test_executable(root.path(), "usage-timeout", &usage_script);
+        let usage_result = run_agy_usage_with_limits(
+            &[usage_program],
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(200),
+            1024,
+            1024,
+        );
+        assert_eq!(usage_result["status"], "runner_failed");
+        let usage_leader_pid: i32 = std::fs::read_to_string(usage_leader)
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::waitpid(usage_leader_pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        agy_test_descendant_stopped(&usage_descendant);
     }
 
     #[cfg(target_os = "linux")]

@@ -216,6 +216,23 @@ Each provider refresh atomically replaces that provider's entire cache
 vector. A valid empty discovery list clears the provider's cached
 snapshots. The bundled Codex, Copilot, Claude and OpenRouter overrides use
 `discoverAccounts` for OpenCode and Pi discovery alongside the single default account.
+OpenCode Go adds a Pi account alongside its native account.
+
+### Native login selection in CrossUsage v1.7.0
+
+Copilot uses `GH_HOST` only for the native account.
+It defaults to `github.com` and accepts a GitHub Enterprise Cloud tenant such
+as `octocorp.ghe.com`.
+Native token candidates must match the selected host.
+The OpenCode and Pi routes each supply only the selected GitHub credential to
+`api.github.com`, even when native candidates or `GH_HOST` are present.
+
+OpenCode Go supports native API keys and Console OAuth credentials.
+The native database takes priority; the legacy file is considered only before
+credential import, with `OPENCODE_API_KEY` as a process-environment fallback.
+For OAuth, the usage and plan requests carry the selected organization when
+available, and the plan cache depends on both token and organization.
+The Pi account uses its own API key, never native Console credentials.
 
 ### Claude and OpenRouter OpenCode credentials
 
@@ -465,9 +482,18 @@ preparation callbacks receive `(ctx, descriptor)`.
 
 ## Bundled monetary corrections
 
-The OpenRouter override corrects monetary text to use the API's USD major units.
+OpenRouter now converts USD to cents natively.
+The `formatUsd` wrapper guards only finite values that would overflow in that conversion.
 It preserves native progress values, credential precedence, requests and failures.
 The shared `ctx.fmt.dollars` helper still accepts cents; its contract is unchanged.
+Only when the current key is identified as a management key does the plugin
+read workspace key metadata and activity for spend totals.
+The CLI does not acquire a management key or request broader permissions.
+
+For OpenRouter activity, the [model-share correction](upstream-plugin-workarounds.md#cu-010-openrouter-model-shares)
+uses unrounded spend for every model in a window with positive spend.
+Otherwise it uses token counts for the entire window.
+It does not change which models are shown or how their costs are rounded.
 
 The DeepSeek override preserves USD preference when both USD and CNY balances are
 available. A CNY-only result uses `format: {kind: "currency", currency: "CNY"}`;
@@ -479,8 +505,8 @@ not alter unrelated USD metrics or account/source routing.
 
 These corrections target the pinned native plugin functions without modifying
 vendored files. See the [JSON output reference](json-output.md#progress-formats-and-units) for
-serialized currency units and [the update report](crossusage-updates/v1.6.1.md)
-for the originating upstream defects and validation boundaries.
+serialized currency units and the [v1.6.1](crossusage-updates/v1.6.1.md) and
+[v1.7.0](crossusage-updates/v1.7.0.md) reports for the upstream defects and validation boundaries.
 
 ## Upstream repair maintenance
 

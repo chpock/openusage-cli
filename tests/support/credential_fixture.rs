@@ -117,10 +117,19 @@ pub fn install(paths: &HermeticPaths, id: &str, options: Value) -> manifest::Loa
                 record('violations', 'keychain write');
                 throw new Error('unexpected keychain write');
             }};
-            ctx.host.ccusage.query = function (opts) {{
-                record('localUsage', opts);
-                return {{status:'ok', data:{{daily:[{{date:new Date().toISOString().slice(0,10), totalTokens:100, totalCost:1}}]}}}};
+            ctx.host.ccusage.query = function () {{
+                record('violations', 'unexpected external usage helper');
+                throw new Error('unexpected external usage helper');
             }};
+            for (const id of ['claude','codex']) {{
+                const reader = ctx.host[id + 'Logs'];
+                const queryDaily = reader.queryDaily;
+                reader.queryDaily = function (opts) {{
+                    const result = queryDaily(opts);
+                    record('localUsage', [id, result.status]);
+                    return result;
+                }};
+            }}
             ctx.host.http.request = function (request) {{
                 record('requests', request);
                 var url = request.url;

@@ -1,11 +1,19 @@
 // ── Copilot override: account discovery + source routing ──────────
 // This override adds OpenCode and Pi accounts to the Copilot plugin.
-// It patches loadToken to route through exact selected credential sources
-// with no cross-file or native fallback.
+// It routes only native accounts through native token discovery and keeps
+// each additional account bound to its prepared credential source.
 
 globalThis.__openusage_ast_patch = {
   functions: [
-    { target: "loadToken", with: "patchLoadToken", mode: "wrap" }
+    { target: "buildTokenLoaders", with: "patchBuildTokenLoaders", mode: "wrap" }
+  ],
+  expressions: [
+    {
+      target: "resolveConfiguredHost",
+      match: 'ctx.host && ctx.host.env && typeof ctx.host.env.get === "function" ? ctx.host.env.get("GH_HOST") : null',
+      with: 'ctx.account && ctx.account.id !== "default" ? null : (ctx.host && ctx.host.env && typeof ctx.host.env.get === "function" ? ctx.host.env.get("GH_HOST") : null)',
+      count: 1
+    }
   ]
 };
 
@@ -16,9 +24,9 @@ globalThis.__openusage_function_overrides = {
   ]
 };
 
-// The AST transformer requires a top-level callback binding. Only patch
-// callbacks escape this closure; credential routes and helpers stay private.
-var patchLoadToken = (function () {
+// The AST transformer requires a top-level callback binding. Credential
+// routes and their helpers remain private to this closure.
+var patchBuildTokenLoaders = (function () {
 
 // ── Helpers ───────────────────────────────────────────────────────
 
@@ -664,17 +672,14 @@ function patchPrepareAccount(ctx, descriptor) {
   throw "Account has no valid preparation selector.";
 }
 
-// ── AST Patch implementations (direct callbacks) ──────────────────
-// Each callback receives (original, ...args) and returns the result
-// directly — no factory/handler wrapping.
+// ── AST patch implementations ─────────────────────────────────────
 
-function patchLoadToken(originalLoadToken, ctx) {
-  var accountId = ctx.account && ctx.account.id;
-
-  if (accountId === "default") {
-    return originalLoadToken(ctx);
+function patchBuildTokenLoaders(originalBuildTokenLoaders, ctx, host) {
+  if (!ctx.account || ctx.account.id === "default") {
+    return originalBuildTokenLoaders(ctx, host);
   }
 
+  var accountId = ctx.account && ctx.account.id;
   var route = ROUTE_REGISTRY[accountId];
   if (!route) {
     logWarn(ctx, "copilot override: unknown account route for " + String(accountId));
@@ -695,7 +700,12 @@ function patchLoadToken(originalLoadToken, ctx) {
     route.token = latestCredential.token;
   }
 
-  return { token: route.token, source: route.origin || "opencode", authPath: route.path };
+  var credential = {
+    token: route.token,
+    domain: null,
+    source: route.origin || "opencode"
+  };
+  return [function () { return credential; }];
 }
 
 // Subscribe to candidate paths so the monitor knows about them.
@@ -708,7 +718,5 @@ globalThis.__openusage_ctx.host.fs.subscribeFile(PI_AUTH_PATH);
 globalThis.__openusage_ctx.host.fs.subscribeFile(PI_ACCOUNTS_PATH);
 globalThis.patchDiscoverAccounts = discoverAccounts;
 globalThis.patchPrepareAccount = patchPrepareAccount;
-return patchLoadToken;
+return patchBuildTokenLoaders;
 })();
-var patchDiscoverAccounts = globalThis.patchDiscoverAccounts;
-var patchPrepareAccount = globalThis.patchPrepareAccount;

@@ -38,19 +38,32 @@ The account-routing and monitoring features are not temporary workarounds.
 - Subscribes to the four candidate files for daemon refresh. OpenCode routing
   does not add credential writes; default-account credential loading and writes
   are delegated to the native plugin.
+- Keeps Pi and OpenCode tokens on public GitHub. Only the native account
+  uses `GH_HOST` and domain-matched native token candidates.
 
-Details: [multi-account discovery](../docs/usage.md#multi-account-discovery) and
+Details: [native login selection](../docs/plugin-overrides.md#native-login-selection-in-crossusage-v170) and
 [authentication-source selection](../docs/configuration.md#authentication-sources).
 This is a first-party feature, not a temporary upstream-bug repair.
 
 ## [openrouter.js](openrouter.js)
 
-**CU-001:** corrects USD balance and daily/weekly/monthly spend text. Upstream
-passes dollar amounts to a formatter that expects cents, understating the text
-values. The override fixes only those formatter inputs; progress amounts, shared
-formatter semantics, credential selection and requests remain unchanged.
+Maintains isolated OpenCode, Pi and Claustrum credentials alongside native login.
+Only an existing management key can supply workspace spend and activity.
 
-Details: [CU-001](../docs/upstream-plugin-workarounds.md#cu-001-openrouter-usd-text).
+**[CU-001](../docs/upstream-plugin-workarounds.md#cu-001-openrouter-usd-text):**
+guards against overflow when converting very large finite dollar amounts to cents in `formatUsd`.
+Native balance, spend and BYOK rendering otherwise run unchanged.
+
+**[CU-010](../docs/upstream-plugin-workarounds.md#cu-010-openrouter-model-shares):**
+calculates all model percentages in each activity window from unrounded spend,
+or from tokens if the window has no spend.
+
+## [cursor.js](cursor.js) and [cursor-nightly.js](cursor-nightly.js)
+
+**[CU-009](../docs/upstream-plugin-workarounds.md#cu-009-cursor-spend-window):**
+limits the displayed rolling cost to today and the preceding 29 local dates.
+The host independently binds both exports to the login used to request quota.
+Removing the window correction must not remove that binding.
 
 ## [deepseek.js](deepseek.js)
 
@@ -62,15 +75,14 @@ format. No exchange-rate conversion or amount rescaling is performed.
 Details: [CU-002](../docs/upstream-plugin-workarounds.md#cu-002-deepseek-balance-currency)
 and [output units](../docs/json-output.md#progress-formats-and-units).
 
-## [antigravity-cli.js](antigravity-cli.js)
+## [claude.js](claude.js)
 
-**CU-004:** when native authentication falls back from an explicit keychain
-account to a service-only lookup, refresh writes back through that successful
-selector rather than the hard-coded account. Explicit-account success is
-unchanged; the correction is scoped to this probe and does not alter the shared
-keychain API or retarget independent writes.
-
-Details: [CU-004](../docs/upstream-plugin-workarounds.md#cu-004-antigravity-cli-refresh-destination).
+Routes OpenCode, Pi and Claustrum accounts separately from native Claude Code.
+Only native usage includes local Claude Code logs.
+[CU-006](../docs/upstream-plugin-workarounds.md#cu-006-claude-profile-recovery)
+respects the profile request's own retry deadline.
+[CU-007](../docs/upstream-plugin-workarounds.md#cu-007-claude-duration-clocks-and-retry-after-anchor)
+uses monotonic time for durations while retaining UTC for credential expiry.
 
 ## [gemini-apps.js](gemini-apps.js)
 

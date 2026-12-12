@@ -688,6 +688,105 @@ fn claude_credential_replacement_invalidates_its_retained_backoff_and_cache() {
 }
 
 #[test]
+fn claude_reset_items_reuse_cached_grants_and_follow_the_selected_credential() {
+    let Some(paths) = hermetic::enter(
+        "claude_reset_items_reuse_cached_grants_and_follow_the_selected_credential",
+    ) else {
+        return;
+    };
+    const REPLACEMENT: &str = "replacement-reset-access";
+    let grant_response = |id: &str, expires_at: &str| Response {
+        status: 200,
+        body: json!({"cedar_ember":{"eligible":true,"grants":[
+            {"id":id,"resets_left":1,"ends_at":expires_at,"type":"weekly",
+             "clears":["seven_day"],"usable_now":true,"paused":false}
+        ]}})
+        .to_string(),
+        headers: Vec::new(),
+        truncated: false,
+        advance_elapsed_ms: None,
+    };
+    let replay = Replay::start();
+    replay.queue(OPENCODE, "/api/oauth/usage", Response::usage(11, 22));
+    replay.queue(
+        OPENCODE,
+        "/api/oauth/usage?cedar_ember=1&skip_spend=1",
+        grant_response("grant-opencode-old", "2099-01-01T00:00:00Z"),
+    );
+    replay.queue(OPENCODE, "/api/oauth/profile", Response::profile());
+    replay.queue(PI, "/api/oauth/usage", Response::usage(33, 44));
+    replay.queue(
+        PI,
+        "/api/oauth/usage?cedar_ember=1&skip_spend=1",
+        grant_response("grant-pi", "2099-02-01T00:00:00Z"),
+    );
+    replay.queue(PI, "/api/oauth/profile", Response::profile());
+    let fixture = Fixture::new(paths, &replay);
+    let first = fixture.refresh(0);
+    let reset_items = |snapshot: &CachedPluginSnapshot| {
+        let value = serde_json::to_value(snapshot).unwrap();
+        value["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|line| line["label"] == "Rate Limit Resets")
+            .unwrap()["resetCreditItems"]
+            .clone()
+    };
+    let opencode_item = json!([{
+        "expiresAt":"2099-01-01T00:00:00.000Z", "kind":"weekly",
+        "claimId":"grant-opencode-old", "usable":true,
+        "confirmDetail":"Refills your weekly limit now. This can't be undone."
+    }]);
+    let pi_item = json!([{
+        "expiresAt":"2099-02-01T00:00:00.000Z", "kind":"weekly",
+        "claimId":"grant-pi", "usable":true,
+        "confirmDetail":"Refills your weekly limit now. This can't be undone."
+    }]);
+    assert_eq!(reset_items(account(&first, "opencode-0")), opencode_item);
+    assert_eq!(reset_items(account(&first, "pi-0")), pi_item);
+    assert_eq!(replay.counts(OPENCODE), [1, 1, 1]);
+    assert_eq!(replay.counts(PI), [1, 1, 1]);
+
+    let cached = fixture.refresh(10_000);
+    assert_eq!(reset_items(account(&cached, "opencode-0")), opencode_item);
+    assert_eq!(reset_items(account(&cached, "pi-0")), pi_item);
+    assert_eq!(replay.counts(OPENCODE), [1, 1, 1]);
+    assert_eq!(replay.counts(PI), [1, 1, 1]);
+
+    fs::write(
+        fixture.paths.root.join(".local/share/opencode/auth.json"),
+        json!({"anthropic":{"type":"oauth","access":REPLACEMENT,
+            "refresh":"replacement-refresh","expires":4_102_444_800_000_i64}})
+        .to_string(),
+    )
+    .unwrap();
+    replay.queue(REPLACEMENT, "/api/oauth/usage", Response::usage(55, 66));
+    replay.queue(
+        REPLACEMENT,
+        "/api/oauth/usage?cedar_ember=1&skip_spend=1",
+        grant_response("grant-opencode-new", "2099-03-01T00:00:00Z"),
+    );
+    replay.queue(REPLACEMENT, "/api/oauth/profile", Response::profile());
+
+    let changed = fixture.refresh(11_000);
+    let replacement_item = json!([{
+        "expiresAt":"2099-03-01T00:00:00.000Z", "kind":"weekly",
+        "claimId":"grant-opencode-new", "usable":true,
+        "confirmDetail":"Refills your weekly limit now. This can't be undone."
+    }]);
+    assert_eq!(
+        reset_items(account(&changed, "opencode-0")),
+        replacement_item
+    );
+    assert_eq!(reset_items(account(&changed, "pi-0")), pi_item);
+    assert_eq!(replay.counts(OPENCODE), [1, 1, 1]);
+    assert_eq!(replay.counts(REPLACEMENT), [1, 1, 1]);
+    assert_eq!(replay.counts(PI), [1, 1, 1]);
+    replay.assert_complete();
+}
+
+#[test]
 fn claude_refreshes_pi_credentials_before_the_cached_probe() {
     let Some(paths) = hermetic::enter("claude_refreshes_pi_credentials_before_the_cached_probe")
     else {

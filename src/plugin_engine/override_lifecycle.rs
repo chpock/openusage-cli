@@ -13,11 +13,8 @@
 ///   override bootstrap → override eval) completes successfully. The test runner
 ///   uses it to evaluate execution scripts and decode results.
 ///
-/// Production calls `run_lifecycle` with no hooks — identical behavior to the
-/// original sealed lifecycle.
-///
-/// Everything here is `pub(super)`—visible within `plugin_engine` but not
-/// exposed publicly. No discovery, probing, or host injection belongs here.
+/// The executor supplies private native bindings through `run_with_host`.
+/// Caller-owned contexts use `run_lifecycle` without these bindings.
 use crate::plugin_engine::{override_api, script_patch};
 use rquickjs::{Ctx, Value};
 
@@ -274,7 +271,7 @@ pub struct LifecycleResult {
 ///
 /// Steps:
 /// 1. Optional `before_plugin` hook (called before plugin eval).
-/// 2. AST-transform the plugin script if an override source is provided.
+/// 2. Apply built-in and optional external AST transformations.
 /// 3. Evaluate the (transformed) plugin script.
 /// 4. If an override source exists, bootstrap `__openusage_override` via
 ///    `override_api::inject`, then evaluate the override script.
@@ -285,7 +282,8 @@ pub struct LifecycleResult {
 ///
 /// Returns the transformed script metadata, or the first stage error.
 ///
-/// Production code calls this with no hooks for identical behavior.
+/// This entry point has no private Cursor export backend. The shipped callers
+/// skip optional enrichment rather than selecting a second login.
 ///
 /// # Panics
 ///
@@ -300,6 +298,27 @@ pub fn run_lifecycle(
     before_plugin: Option<&dyn Fn(&Ctx<'_>) -> Result<(), JsError>>,
     after_lifecycle: Option<&dyn Fn(&Ctx<'_>) -> Result<(), JsError>>,
 ) -> Result<LifecycleResult, OverrideLifecycleError> {
+    run_with_host(
+        ctx,
+        plugin_id,
+        plugin_source,
+        override_source,
+        before_plugin,
+        after_lifecycle,
+        None,
+    )
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) fn run_with_host(
+    ctx: &Ctx<'_>,
+    plugin_id: &str,
+    plugin_source: &str,
+    override_source: Option<&str>,
+    before_plugin: Option<&dyn Fn(&Ctx<'_>) -> Result<(), JsError>>,
+    after_lifecycle: Option<&dyn Fn(&Ctx<'_>) -> Result<(), JsError>>,
+    cursor: Option<super::cursor_remote::Backend>,
+) -> Result<LifecycleResult, OverrideLifecycleError> {
     // 0. Before-plugin hook (harness/setup for tests)
     if let Some(hook) = before_plugin {
         hook(ctx).map_err(OverrideLifecycleError::Hook)?;
@@ -312,13 +331,14 @@ pub fn run_lifecycle(
         )?;
 
     // 2. Evaluate the (transformed) plugin script
-    ctx.eval::<(), _>(transform_result.script.as_bytes())
-        .map_err(|_| {
-            OverrideLifecycleError::PluginEval(JsError::from_caught(
-                LifecycleStage::PluginEval,
-                ctx,
-            ))
-        })?;
+    if super::cursor_remote::is_shipped(plugin_id, plugin_source) {
+        super::cursor_remote::eval_shipped(ctx, plugin_id, &transform_result.script, cursor)
+    } else {
+        ctx.eval::<(), _>(transform_result.script.as_bytes())
+    }
+    .map_err(|_| {
+        OverrideLifecycleError::PluginEval(JsError::from_caught(LifecycleStage::PluginEval, ctx))
+    })?;
 
     // 3. If override source is present, bootstrap and evaluate
     if let Some(override_src) = override_source {

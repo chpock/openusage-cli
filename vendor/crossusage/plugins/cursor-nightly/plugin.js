@@ -9,8 +9,11 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
   const PLAN_URL = BASE_URL + "/aiserver.v1.DashboardService/GetPlanInfo"
   const REFRESH_URL = BASE_URL + "/oauth/token"
   const CREDITS_URL = BASE_URL + "/aiserver.v1.DashboardService/GetCreditGrantsBalance"
+  const COMPLAT_CREDIT_BALANCE_URL =
+    BASE_URL + "/aiserver.v1.DashboardService/GetComplatCreditBalance"
   const USAGE_LIMIT_GRANTS_URL =
     BASE_URL + "/aiserver.v1.DashboardService/GetUsageLimitStatusAndActiveGrants"
+  const USAGE_STATUS_URL = "https://cursor.com/api/dashboard/v2/usage-status?scope=user"
   const REST_USAGE_URL = "https://cursor.com/api/usage"
   const REST_USAGE_SUMMARY_URL = "https://cursor.com/api/usage-summary"
   const STRIPE_URL = "https://cursor.com/api/auth/stripe"
@@ -208,12 +211,64 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     }
   }
 
+  // Cursor 3.2x+ keeps the desktop app's own tokens encrypted in state.vscdb as
+  // "cursor-safe-storage:v1:<base64>" (Electron safeStorage). That is ciphertext, not a
+  // token: sent to the API it is rejected as "not logged in". `agent login` (Cursor CLI)
+  // writes plaintext tokens to <app data>/Cursor/auth.json (or ~/.config/cursor/auth.json
+  // on case-sensitive Linux) instead, so use that.
+  const ENCRYPTED_AUTH_PREFIX = "cursor-safe-storage:"
+  const CLI_AUTH_FILES = ["Cursor/auth.json", "cursor/auth.json"]
+  const ENCRYPTED_AUTH_MESSAGE =
+    "Cursor keeps its sign-in encrypted, which CrossUsage cannot read. Run `agent login` (Cursor CLI), then refresh."
+
+  function isEncryptedAuthValue(value) {
+    return typeof value === "string" && value.trim().indexOf(ENCRYPTED_AUTH_PREFIX) === 0
+  }
+
+  // The Cursor CLI login belongs to the stable app. This file is also bundled as the
+  // Nightly plugin (generated from this one), so Nightly must opt out here.
+  function isNightly(ctx) {
+    return cursorBaseProviderId(ctx) === "cursor-nightly"
+  }
+
+  function encryptedAuthMessage(ctx) {
+    return isNightly(ctx)
+      ? "Cursor Nightly keeps its sign-in encrypted, which CrossUsage cannot read."
+      : ENCRYPTED_AUTH_MESSAGE
+  }
+
+  function readCliAuthFile(ctx) {
+    if (isNightly(ctx)) return null
+    try {
+      if (!ctx.host.fs || typeof ctx.host.fs.firstExistingAppSupport !== "function") return null
+      var path = null
+      for (var i = 0; i < CLI_AUTH_FILES.length; i++) {
+        path = ctx.host.fs.firstExistingAppSupport(CLI_AUTH_FILES[i])
+        if (path) break
+      }
+      if (!path) return null
+      const parsed = ctx.util.tryParseJson(ctx.host.fs.readText(path))
+      if (!parsed || typeof parsed !== "object") return null
+      const accessToken = typeof parsed.accessToken === "string" ? parsed.accessToken.trim() : ""
+      const refreshToken = typeof parsed.refreshToken === "string" ? parsed.refreshToken.trim() : ""
+      if (!accessToken && !refreshToken) return null
+      return { accessToken: accessToken || null, refreshToken: refreshToken || null }
+    } catch (e) {
+      ctx.host.log.warn("cursor cli auth file read failed: " + String(e))
+      return null
+    }
+  }
+
   function loadAuthState(ctx) {
     const injected = readInjectedCredential(ctx)
     if (injected) return injected
 
-    const sqliteAccessToken = readStateValue(ctx, "cursorAuth/accessToken")
-    const sqliteRefreshToken = readStateValue(ctx, "cursorAuth/refreshToken")
+    let sqliteAccessToken = readStateValue(ctx, "cursorAuth/accessToken")
+    let sqliteRefreshToken = readStateValue(ctx, "cursorAuth/refreshToken")
+    const encryptedAtRest = isEncryptedAuthValue(sqliteAccessToken) || isEncryptedAuthValue(sqliteRefreshToken)
+    if (isEncryptedAuthValue(sqliteAccessToken)) sqliteAccessToken = null
+    if (isEncryptedAuthValue(sqliteRefreshToken)) sqliteRefreshToken = null
+    if (encryptedAtRest) ctx.host.log.info("state.vscdb auth is encrypted at rest; ignoring it")
     const sqliteMembershipTypeRaw = readStateValue(ctx, "cursorAuth/stripeMembershipType")
     const sqliteMembershipType = typeof sqliteMembershipTypeRaw === "string"
       ? sqliteMembershipTypeRaw.trim().toLowerCase()
@@ -252,10 +307,20 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       }
     }
 
+    const cliAuth = readCliAuthFile(ctx)
+    if (cliAuth) {
+      return {
+        accessToken: cliAuth.accessToken,
+        refreshToken: cliAuth.refreshToken,
+        source: "cli-file",
+      }
+    }
+
     return {
       accessToken: null,
       refreshToken: null,
       source: null,
+      encryptedAtRest: encryptedAtRest,
     }
   }
 
@@ -319,7 +384,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
           format: { kind: "count", suffix: " req" },
         }),
         ctx.line.progress({
-          label: "Cursor Models",
+          label: "Build Models",
           used: 18,
           limit: 100,
           format: { kind: "percent" },
@@ -369,6 +434,10 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     }
     if (source === "keychain") {
       return writeKeychainValue(ctx, KEYCHAIN_ACCESS_TOKEN_SERVICE, accessToken)
+    }
+    if (source === "cli-file") {
+      // The CLI owns this file; keep a refreshed token in memory only.
+      return false
     }
     return writeStateValue(ctx, "cursorAuth/accessToken", accessToken)
   }
@@ -531,6 +600,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       coerceNumericField(su, "pooledLimit")
       coerceNumericField(su, "pooledUsed")
       coerceNumericField(su, "pooledRemaining")
+      coerceNumericField(su, "totalSpend")
     }
   }
 
@@ -714,6 +784,117 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     }
   }
 
+  function fetchComplatCreditBalance(ctx, accessToken) {
+    try {
+      var resp = connectPost(ctx, COMPLAT_CREDIT_BALANCE_URL, accessToken)
+      if (!resp || resp.status < 200 || resp.status >= 300) {
+        ctx.host.log.warn(
+          "optional complat credit balance returned HTTP " + (resp ? String(resp.status) : "none")
+        )
+        return null
+      }
+      var parsed = ctx.util.tryParseJson(resp.bodyText)
+      return parsed && typeof parsed === "object" ? parsed : null
+    } catch (e) {
+      ctx.host.log.warn("optional complat credit balance request failed: " + String(e))
+      return null
+    }
+  }
+
+  function fetchUsageStatus(ctx, accessToken) {
+    var session = buildSessionToken(ctx, accessToken)
+    if (!session) {
+      ctx.host.log.warn("usage-status: cannot build session token")
+      return null
+    }
+    try {
+      var resp = ctx.util.request({
+        method: "GET",
+        url: USAGE_STATUS_URL,
+        headers: {
+          Authorization: "Bearer " + accessToken,
+          Cookie: "WorkosCursorSessionToken=" + session.sessionToken,
+          Accept: "application/json",
+          Origin: "https://cursor.com",
+          Referer: "https://cursor.com/dashboard",
+          "User-Agent": CURSOR_WEB_USER_AGENT,
+        },
+        timeoutMs: 10000,
+      })
+      if (!resp || resp.status < 200 || resp.status >= 300) {
+        ctx.host.log.warn(
+          "optional usage-status returned HTTP " + (resp ? String(resp.status) : "none")
+        )
+        return null
+      }
+      var parsed = ctx.util.tryParseJson(resp.bodyText)
+      return parsed && typeof parsed === "object" ? parsed : null
+    } catch (e) {
+      ctx.host.log.warn("optional usage-status request failed: " + String(e))
+      return null
+    }
+  }
+
+  function onDemandSpendCents(reported, limit, remaining, fallbackReported) {
+    for (var i = 0; i < reported.length; i++) {
+      if (reported[i] > 0) return reported[i]
+    }
+    if (remaining !== null) {
+      return Math.max(0, limit - remaining)
+    }
+    if (fallbackReported) {
+      for (var j = 0; j < fallbackReported.length; j++) {
+        if (fallbackReported[j] > 0) return fallbackReported[j]
+      }
+    }
+    return reported.length > 0 ? reported[0] : 0
+  }
+
+  function appendUnifiedCredits(ctx, balance, lines) {
+    if (!balance || typeof balance !== "object") return
+    var remainingRaw = readFiniteNumber(balance.usdRemainingCents)
+    var remainingCents = Number.isFinite(remainingRaw) ? Math.max(0, remainingRaw) : 0
+    lines.push(ctx.line.text({
+      label: "Credits",
+      value: "$" + String(ctx.fmt.dollars(remainingCents)) + " left",
+    }))
+  }
+
+  function appendUnifiedAdditionalUsage(ctx, status, lines) {
+    if (!status || typeof status !== "object") return
+    var availability = typeof status.availability === "string" ? status.availability : "available"
+    if (availability !== "available") return
+    var monthly = status.monthlyUsage
+    if (!monthly || typeof monthly !== "object") return
+    if (monthly.additionalUsageOff === true) return
+    var limitCents = readFiniteNumber(monthly.limitCents)
+    if (Number.isFinite(limitCents) && limitCents === 0) return
+    var usedRaw = readFiniteNumber(monthly.usedCents)
+    var usedDollars = ctx.fmt.dollars(Number.isFinite(usedRaw) ? Math.max(0, usedRaw) : 0)
+    if (!Number.isFinite(limitCents) || limitCents < 0) {
+      lines.push(ctx.line.text({
+        label: "On-demand",
+        value: "$" + String(usedDollars),
+      }))
+      return
+    }
+    var resetsMs = monthly.resetsAt ? ctx.util.parseDateMs(monthly.resetsAt) : null
+    var startMs = monthly.periodStart ? ctx.util.parseDateMs(monthly.periodStart) : null
+    var periodMs =
+      Number.isFinite(startMs) && Number.isFinite(resetsMs) && resetsMs > startMs
+        ? resetsMs - startMs
+        : 30 * 24 * 60 * 60 * 1000
+    var opts = {
+      label: "On-demand",
+      used: usedDollars,
+      limit: ctx.fmt.dollars(limitCents),
+      format: { kind: "dollars" },
+      periodDurationMs: periodMs,
+    }
+    if (Number.isFinite(resetsMs)) opts.resetsAt = ctx.util.toIso(resetsMs)
+    lines.push(ctx.line.progress(opts))
+  }
+
   /**
    * Build plan label + progress lines from a Connect-shaped usage object (same JSON as
    * GetCurrentPeriodUsage). Returns null when a team account needs the legacy request-based REST path.
@@ -722,11 +903,12 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     options = options || {}
     const creditGrants = options.creditGrants
     const stripeBalanceCents = options.stripeBalanceCents || 0
+    const unified = options.unified || null
 
     coerceUsageNumbers(usage)
 
     if (usage.enabled === false || !usage.planUsage) {
-      throw "No active Cursor subscription."
+      throw "No active Grok Build subscription."
     }
 
     const normalizedPlanName = typeof planName === "string"
@@ -753,22 +935,26 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
 
     const lines = []
 
-    const hasCreditGrants = creditGrants && creditGrants.hasCreditGrants === true
-    const grantTotalCents = hasCreditGrants ? parseInt(creditGrants.totalCents, 10) : 0
-    const grantUsedCents = hasCreditGrants ? parseInt(creditGrants.usedCents, 10) : 0
-    const hasValidGrantData = hasCreditGrants &&
-      grantTotalCents > 0 &&
-      !isNaN(grantTotalCents) &&
-      !isNaN(grantUsedCents)
-    const combinedTotalCents = (hasValidGrantData ? grantTotalCents : 0) + stripeBalanceCents
+    if (unified) {
+      appendUnifiedCredits(ctx, unified.creditBalance, lines)
+    } else {
+      const hasCreditGrants = creditGrants && creditGrants.hasCreditGrants === true
+      const grantTotalCents = hasCreditGrants ? parseInt(creditGrants.totalCents, 10) : 0
+      const grantUsedCents = hasCreditGrants ? parseInt(creditGrants.usedCents, 10) : 0
+      const hasValidGrantData = hasCreditGrants &&
+        grantTotalCents > 0 &&
+        !isNaN(grantTotalCents) &&
+        !isNaN(grantUsedCents)
+      const combinedTotalCents = (hasValidGrantData ? grantTotalCents : 0) + stripeBalanceCents
 
-    if (combinedTotalCents > 0) {
-      lines.push(ctx.line.progress({
-        label: "Credits",
-        used: ctx.fmt.dollars(hasValidGrantData ? grantUsedCents : 0),
-        limit: ctx.fmt.dollars(combinedTotalCents),
-        format: { kind: "dollars" },
-      }))
+      if (combinedTotalCents > 0) {
+        lines.push(ctx.line.progress({
+          label: "Credits",
+          used: ctx.fmt.dollars(hasValidGrantData ? grantUsedCents : 0),
+          limit: ctx.fmt.dollars(combinedTotalCents),
+          format: { kind: "dollars" },
+        }))
+      }
     }
 
     const planUsed = hasPlanUsageLimit
@@ -791,11 +977,12 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     }
 
     const su = usage.spendLimitUsage
-    const isTeamAccount = (
-      normalizedPlanName === "team" ||
+    const pooledLimit = su ? readFiniteNumber(su.pooledLimit) : NaN
+    const isTeamByShape = (
       (su && su.limitType === "team") ||
-      (su && typeof su.pooledLimit === "number" && su.pooledLimit > 0)
+      (Number.isFinite(pooledLimit) && pooledLimit > 0)
     )
+    const isTeamAccount = normalizedPlanName === "team" || isTeamByShape
 
     if (isTeamAccount && hasModelPools) {
       // Modern Teams seats still report the old $20 allowance. Structured pool data wins;
@@ -842,9 +1029,14 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       }))
     }
 
+    if (unified) {
+      appendUnifiedAdditionalUsage(ctx, unified.usageStatus, lines)
+      return { plan: plan, lines: lines }
+    }
+
     if (typeof pu.autoPercentUsed === "number" && Number.isFinite(pu.autoPercentUsed)) {
       lines.push(ctx.line.progress({
-        label: "Cursor Models",
+        label: "Build Models",
         used: pu.autoPercentUsed,
         limit: 100,
         format: { kind: "percent" },
@@ -865,14 +1057,47 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     }
 
     if (su) {
-      const limit = su.individualLimit ?? su.pooledLimit ?? 0
-      const remaining = su.individualRemaining ?? su.pooledRemaining ?? 0
-      if (limit > 0) {
-        const used = limit - remaining
+      const individualLimit = readFiniteNumber(su.individualLimit)
+      const pooledUsed = readFiniteNumber(su.pooledUsed)
+      const hasTeamSpend = isTeamByShape || (Number.isFinite(pooledUsed) && pooledUsed > 0)
+      var budgetLimit = 0
+      var spentFields
+      var fallbackSpentFields = []
+      var remainingField = null
+      if (Number.isFinite(individualLimit) && individualLimit > 0) {
+        budgetLimit = individualLimit
+        spentFields = ["individualUsed"]
+        if (!hasTeamSpend) fallbackSpentFields = ["totalSpend"]
+        remainingField = "individualRemaining"
+      } else if (Number.isFinite(pooledLimit) && pooledLimit > 0) {
+        budgetLimit = pooledLimit
+        spentFields = ["pooledUsed"]
+        remainingField = "pooledRemaining"
+      } else {
+        spentFields = ["individualUsed", "pooledUsed", "totalSpend"]
+      }
+      var reportedSpent = []
+      for (var sIdx = 0; sIdx < spentFields.length; sIdx++) {
+        var val = readFiniteNumber(su[spentFields[sIdx]])
+        if (Number.isFinite(val)) reportedSpent.push(val)
+      }
+      var fallbackSpent = []
+      for (var fIdx = 0; fIdx < fallbackSpentFields.length; fIdx++) {
+        var fVal = readFiniteNumber(su[fallbackSpentFields[fIdx]])
+        if (Number.isFinite(fVal)) fallbackSpent.push(fVal)
+      }
+      var remainingVal = remainingField !== null ? readFiniteNumber(su[remainingField]) : NaN
+      var spent = onDemandSpendCents(
+        reportedSpent,
+        budgetLimit,
+        Number.isFinite(remainingVal) ? remainingVal : null,
+        fallbackSpent
+      )
+      if (budgetLimit > 0) {
         lines.push(ctx.line.progress({
           label: "On-demand",
-          used: ctx.fmt.dollars(used),
-          limit: ctx.fmt.dollars(limit),
+          used: ctx.fmt.dollars(spent),
+          limit: ctx.fmt.dollars(budgetLimit),
           format: { kind: "dollars" },
         }))
       }
@@ -956,7 +1181,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
         }
       } catch (e) {
         if (typeof e === "string") {
-          if (e === "No active Cursor subscription." || e === "Total usage limit missing from API response.") {
+          if (e === "No active Grok Build subscription." || e === "Total usage limit missing from API response.") {
             throw e
           }
           ctx.host.log.warn("request-based: connect-style parse failed: " + e)
@@ -1132,7 +1357,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       : null
     if (!plan) return
     var pairs = [
-      ["autoPercentUsed", "Cursor Models"],
+      ["autoPercentUsed", "Build Models"],
       ["apiPercentUsed", "Other Models"],
     ]
     for (var i = 0; i < pairs.length; i++) {
@@ -1222,7 +1447,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       ctx,
       accessToken,
       planName,
-      "Cursor request-based usage data unavailable. Try again later."
+      "Grok Build request-based usage data unavailable. Try again later."
     )
   }
 
@@ -1345,6 +1570,21 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     return String(num) + " tokens"
   }
 
+  // `queryDaily` / `queryMtd` report where their dollars came from:
+  //   "csv"    - Cursor's billing export; costUsd is what Cursor actually charged.
+  //   "events" - per-event token counts priced locally from a price table. That is
+  //              a list-price estimate, and it is non-zero even for usage the plan
+  //              already covers.
+  // Hosts that predate the field send nothing; then we claim neither.
+  var CURSOR_BILLED_SUBTITLE = "On-demand usage billed by Cursor"
+  var CURSOR_ESTIMATE_SUBTITLE = "Estimated at API rates · not billed"
+
+  function cursorSpendFraming(source, hasCost) {
+    if (source === "events") return { prefix: "≈", subtitle: CURSOR_ESTIMATE_SUBTITLE }
+    if (source === "csv") return { prefix: "", subtitle: hasCost ? CURSOR_BILLED_SUBTITLE : null }
+    return { prefix: "", subtitle: hasCost ? "From Cursor usage export" : null }
+  }
+
   function attachCursorMtdUsage(ctx, result) {
     if (!result || !Array.isArray(result.lines)) return result
     if (!ctx.host.cursorUsageExport || typeof ctx.host.cursorUsageExport.queryMtd !== "function") return result
@@ -1362,19 +1602,17 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       var total = d.totalTokens != null ? d.totalTokens : inputTok + outputTok
       var value = formatCompactTokens(total)
       var hasCost = d.costUsd != null && Number(d.costUsd) > 0
+      var framing = cursorSpendFraming(d.source, hasCost)
       if (inputTok > 0 || outputTok > 0) {
         value = formatCompactTokens(inputTok) + " in · " + formatCompactTokens(outputTok) + " out"
-        if (hasCost) value += " · $" + Number(d.costUsd).toFixed(2)
+        if (hasCost) value += " · " + framing.prefix + "$" + Number(d.costUsd).toFixed(2)
       } else if (hasCost) {
-        value += " · $" + Number(d.costUsd).toFixed(2)
+        value += " · " + framing.prefix + "$" + Number(d.costUsd).toFixed(2)
       }
       result.lines.push(ctx.line.text({
         label: "MTD usage",
         value: value,
-        // Costs from token×price tables are estimates (#886); tokens come from the export.
-        subtitle: hasCost
-          ? "Estimated spend from Cursor usage export"
-          : "From Cursor dashboard export (billing data)",
+        subtitle: framing.subtitle || "From Cursor dashboard export (billing data)",
       }))
     } catch (e) {
       // Never drop primary Connect usage when export enrichment fails (#948).
@@ -1384,8 +1622,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
   }
 
   function persistCursorBillingDaily(ctx, displayName) {
-    if (!ctx.host.cursorUsageExport || typeof ctx.host.cursorUsageExport.queryDaily !== "function") return
-    if (!ctx.host.usageDaily || typeof ctx.host.usageDaily.ingest !== "function") return
+    if (!ctx.host.cursorUsageExport || typeof ctx.host.cursorUsageExport.queryDaily !== "function") return null
     try {
       var resp = ctx.host.cursorUsageExport.queryDaily({
         since: cursorSince31DaysAgo(),
@@ -1395,9 +1632,9 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
         if (resp && resp.status && resp.status !== "ok") {
           ctx.host.log.warn("usage export daily query failed: status=" + String(resp.status))
         }
-        return
+        return null
       }
-      if (!resp.data.daily.length) return
+      if (!resp.data.daily.length) return null
       var daily = resp.data.daily.map(function (row) {
         return {
           date: row.date,
@@ -1407,15 +1644,88 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
           costUsd: row.costUsd,
         }
       })
-      ctx.host.usageDaily.ingest({
-        displayName: displayName,
-        source: "cursor_billing",
-        daily: daily,
-      })
+      if (ctx.host.usageDaily && typeof ctx.host.usageDaily.ingest === "function") {
+        ctx.host.usageDaily.ingest({
+          displayName: displayName,
+          source: "cursor_billing",
+          daily: daily,
+        })
+      }
+      return { daily: daily, source: resp.data.source || null }
     } catch (e) {
       // Log only — never clear primary Connect usage (#948).
       ctx.host.log.warn("cursor billing daily ingest failed: " + String(e))
+      return null
     }
+  }
+
+  // The Total Spend card aggregates lines labelled Today / Yesterday / Last 30
+  // Days. Claude and Codex emit them from local session logs; Cursor has no
+  // such logs, but the billing export already gives us a per-day series — the
+  // same one that feeds the activity chart. Surface it in the shape the card
+  // expects instead of only as a month-to-date lump sum.
+  function cursorDayKey(value) {
+    if (value === null || value === undefined) return ""
+    var digits = String(value).replace(/[^0-9]/g, "")
+    return digits.length >= 8 ? digits.slice(0, 8) : digits
+  }
+
+  function cursorYesterdayYyyymmdd() {
+    var d = new Date()
+    d.setDate(d.getDate() - 1)
+    return cursorYyyymmdd(d)
+  }
+
+  function cursorSpendLabel(cost, prefix) {
+    return (prefix || "") + "$" + (Number(cost) || 0).toFixed(2)
+  }
+
+  // Cost only, deliberately: queryDaily's inputTokens folds cache reads into
+  // the input count (120M in / 0.5M out on a single day), while queryMtd
+  // reports them excluded. Printing tokens here would contradict the MTD line
+  // by ~30x. On the billing-CSV path the cost figures do reconcile — summing
+  // costUsd over Aug 1-16 reproduced the MTD total exactly.
+  function pushCursorDailyCostLines(lines, ctx, daily, source) {
+    if (!Array.isArray(lines) || !Array.isArray(daily) || !daily.length) return
+
+    var byDate = {}
+    var overallCost = 0
+    var hasCost = false
+    for (var i = 0; i < daily.length; i += 1) {
+      var row = daily[i]
+      if (!row) continue
+      var cost = Number(row.costUsd)
+      if (!Number.isFinite(cost)) cost = 0
+      if (cost > 0) hasCost = true
+
+      var key = cursorDayKey(row.date)
+      // The export may split a date across models — accumulate, don't replace.
+      if (key) byDate[key] = (byDate[key] || 0) + cost
+      overallCost += cost
+    }
+
+    // On the billing-CSV path these are real charges: costUsd drops to $0.00 once
+    // usage is covered by the included allowance (checked against the on-demand
+    // invoices for the Jul 10 - Aug 10 cycle). On the events path they are a
+    // price-table estimate, so the framing says so.
+    var framing = cursorSpendFraming(source, hasCost)
+    var days = [
+      { label: "Today", cost: byDate[cursorYyyymmdd(new Date())] },
+      { label: "Yesterday", cost: byDate[cursorYesterdayYyyymmdd()] },
+    ]
+    for (var d = 0; d < days.length; d += 1) {
+      lines.push(ctx.line.text({
+        label: days[d].label,
+        value: cursorSpendLabel(days[d].cost, framing.prefix),
+        subtitle: framing.subtitle,
+      }))
+    }
+
+    lines.push(ctx.line.text({
+      label: "Last 30 Days",
+      value: cursorSpendLabel(overallCost, framing.prefix),
+      subtitle: framing.subtitle,
+    }))
   }
 
   function attachCursorTranscriptActivity(ctx, result) {
@@ -1430,7 +1740,10 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
 
   function attachCursorBillingDaily(ctx, result) {
     if (!result) return result
-    persistCursorBillingDaily(ctx, cursorAccountDisplayName(ctx))
+    var billing = persistCursorBillingDaily(ctx, cursorAccountDisplayName(ctx))
+    if (billing && Array.isArray(result.lines)) {
+      pushCursorDailyCostLines(result.lines, ctx, billing.daily, billing.source)
+    }
     return result
   }
 
@@ -1488,7 +1801,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
 
   function insertGrokBotLine(lines, grokLine) {
     if (!grokLine || !Array.isArray(lines)) return
-    var anchors = ["Other Models", "Cursor Models", "Total usage"]
+    var anchors = ["Other Models", "Build Models", "Total usage"]
     var insertAt = -1
     for (var a = 0; a < anchors.length; a++) {
       for (var i = 0; i < lines.length; i++) {
@@ -1515,9 +1828,11 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
   }
 
   var lastProbeAccessToken = null
+  var lastProbeIsMerged = false
 
   function probeImpl(ctx) {
     lastProbeAccessToken = null
+    lastProbeIsMerged = false
     const authState = loadAuthState(ctx)
     let accessToken = authState.accessToken
     const refreshTokenValue = authState.refreshToken
@@ -1531,7 +1846,8 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
     }
 
     if (!accessToken && !refreshTokenValue) {
-      ctx.host.log.error("probe failed: no access or refresh token in sqlite/keychain")
+      ctx.host.log.error("probe failed: no access or refresh token in sqlite/keychain/cli file")
+      if (authState.encryptedAtRest) throw encryptedAuthMessage(ctx)
       throw "Not logged in. " + LOGIN_HINT
     }
 
@@ -1689,13 +2005,17 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       throw "Usage response invalid. Try again later."
     }
 
-    // Fetch plan info early (needed for request-based fallback detection)
+    // Fetch plan info early (needed for request-based fallback and unified-account detection)
     let planName = ""
+    let isMerged = false
     let planInfoUnavailable = false
     try {
       const planResp = connectPost(ctx, PLAN_URL, accessToken)
       if (planResp.status >= 200 && planResp.status < 300) {
         const plan = ctx.util.tryParseJson(planResp.bodyText)
+        if (plan && plan.isMerged === true) {
+          isMerged = true
+        }
         if (plan && plan.planInfo && typeof plan.planInfo.planName === "string") {
           planName = plan.planInfo.planName
         } else if (plan && plan.planInfo) {
@@ -1709,6 +2029,7 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
       planInfoUnavailable = true
       ctx.host.log.warn("optional plan request failed: " + String(e))
     }
+    lastProbeIsMerged = isMerged
 
     const normalizedPlanName = typeof planName === "string"
       ? planName.trim().toLowerCase()
@@ -1758,7 +2079,18 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
 
     // Team plans may omit `enabled` even with valid plan usage data.
     if (usage.enabled === false || !usage.planUsage) {
-      throw "No active Cursor subscription."
+      throw "No active Grok Build subscription."
+    }
+
+    if (isMerged) {
+      const complatBalance = fetchComplatCreditBalance(ctx, accessToken)
+      const usageStatus = fetchUsageStatus(ctx, accessToken)
+      return buildPlanAndLinesFromConnectStyleUsage(ctx, usage, planName, {
+        unified: {
+          creditBalance: complatBalance,
+          usageStatus: usageStatus,
+        },
+      })
     }
 
     let creditGrants = null
@@ -1791,7 +2123,9 @@ globalThis.__OPENUSAGE_PLUGIN_REGISTRATION_ID__ = "cursor-nightly";
 
   function probe(ctx) {
     var result = probeImpl(ctx)
-    result = attachGrokBotUsage(ctx, result, lastProbeAccessToken)
+    if (!lastProbeIsMerged) {
+      result = attachGrokBotUsage(ctx, result, lastProbeAccessToken)
+    }
     result = attachCursorTranscriptActivity(ctx, result)
     result = attachCursorBillingDaily(ctx, result)
     return attachCursorMtdUsage(ctx, result)

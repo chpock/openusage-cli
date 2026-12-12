@@ -480,12 +480,18 @@ fn host_http_and_plugin_logs_redact_current_provider_credentials() {
     let devin = "devin-session-token$private-middle-0123456789";
     let email = "operator-private-middle@example.invalid";
     let identity = "identity-private-middle-0123456789";
+    let organization = "org-private-middle-0123456789";
+    let session = "eyJhbGciOiJkaXIifQ..ivBytes.ciphertextMarker.authTagMarker";
     let body = json!({
         "note":format!("__Secure-1PSID={cookie}; theme=light"),
+        "cookie":session, "username":identity, "rpc_token":identity, "simpleToken":identity,
         "session":devin, "owner":email, "org_id":identity,
-        "accountDisplayName":identity, "uuid":identity, "count":7
+        "accountDisplayName":identity, "uuid":identity, "count":7,
+        "name":"See \"/orgs/acme\" hidden-name-middle-1234",
+        "billing":format!("https://example.invalid/orgs/{organization}/repos")
     });
-    let response_body = body.to_string();
+    let wire = body.to_string().replace('/', r#"\/"#);
+    let response_body = wire.clone();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
@@ -504,7 +510,7 @@ fn host_http_and_plugin_logs_redact_current_provider_credentials() {
         String::from_utf8(request).unwrap()
     });
     let url = format!(
-        "http://{address}/accounts/{account}/usage?cookie={cookie}&sid={cookie}&sapisid={cookie}&mode=total"
+        "http://{address}/accounts/{account}/organizations/{organization}/usage?cookie={cookie}&sid={cookie}&sapisid={cookie}&mode=total"
     );
     let message =
         format!("session __Secure-1PSID={cookie}; credential={devin}; owner={email}; count=7");
@@ -514,24 +520,39 @@ fn host_http_and_plugin_logs_redact_current_provider_credentials() {
             r#"
         var response = ctx.host.http.request({{url:{url}, method:'GET', timeoutMs:5000}});
         ctx.host.log.info({message});
-        var result = {{received:ctx.util.tryParseJson(response.bodyText)}};
+        var result = {{received:ctx.util.tryParseJson(response.bodyText), raw:response.bodyText}};
     "#,
             url = serde_json::to_string(&url).unwrap(),
             message = serde_json::to_string(&message).unwrap()
         ),
     );
     let request = server.join().unwrap();
-    assert!(request.starts_with(&format!("GET /accounts/{account}/usage?cookie={cookie}&sid={cookie}&sapisid={cookie}&mode=total HTTP/1.1\r\n")));
+    assert!(request.starts_with(&format!("GET /accounts/{account}/organizations/{organization}/usage?cookie={cookie}&sid={cookie}&sapisid={cookie}&mode=total HTTP/1.1\r\n")));
+    assert_eq!(
+        result["raw"], wire,
+        "only the diagnostic copy may be decoded"
+    );
     assert_eq!(
         result["received"], body,
         "redaction must not alter the actual HTTP payload"
     );
     let output = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
     assert!(output.contains("[plugin:host-contract] HTTP GET"));
+    assert!(output.contains(" -> 200 | ") && output.contains("/orgs/org-...6789/repos"));
+    assert!(!output.contains("hidden-name-middle"), "{output}");
+    assert!(output.contains("See ...1234"), "{output}");
     assert!(output.contains("__Secure-1PSID="));
     assert!(output.contains("count=7"));
     assert!(output.contains("&mode=total"));
-    for secret in [cookie, account, devin, email, identity] {
+    for secret in [
+        cookie,
+        account,
+        devin,
+        email,
+        identity,
+        organization,
+        "ciphertextMarker",
+    ] {
         assert!(
             !output.contains(secret),
             "synthetic credential leaked: {output}"
