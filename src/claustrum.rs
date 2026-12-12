@@ -217,7 +217,7 @@ fn accounts(plugin_id: &str, inventory: &Inventory) -> Result<Vec<Account>> {
         if matches && row.operations.iter().any(|operation| operation == "read") {
             result.push(Account {
                 credential_id: row.id.clone(),
-                name: format!("Claustrum {}", row.email.as_deref().unwrap_or(&row.id)),
+                name: row.email.as_deref().unwrap_or(&row.id).to_owned(),
                 account_id: row.account_id.clone(),
             });
         }

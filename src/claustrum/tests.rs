@@ -179,6 +179,7 @@ fn wire_discovery_reads_inventory_without_fetching_tokens() {
             assert_eq!(params, json!({"enrollment_token":"a".repeat(64)}));
             inventory_result(vec![
                 json!({"id":"custom","type":"unknown","auth_method":"oauth","refresh_adapter":"anthropic","provider_ids":[],"operations":["read"],"email":"fixture@example.test","account_id":"acct","categories":[],"serves":["anthropic"],"state":"active","record_version":1}),
+                json!({"id":"oauth:anthropic:backup","type":"oauth","auth_method":"oauth","refresh_adapter":"anthropic","provider_ids":[],"operations":["read"],"categories":[],"serves":["anthropic"],"state":"active","record_version":1}),
             ])
         }),
     )]);
@@ -190,7 +191,10 @@ fn wire_discovery_reads_inventory_without_fetching_tokens() {
     .unwrap();
     assert_eq!(
         serde_json::to_value(&accounts).unwrap(),
-        json!([{"credentialId":"custom","name":"Claustrum fixture@example.test","accountId":"acct"}])
+        json!([
+            {"credentialId":"custom","name":"fixture@example.test","accountId":"acct"},
+            {"credentialId":"oauth:anthropic:backup","name":"oauth:anthropic:backup"}
+        ])
     );
     peer.task.join().unwrap();
 }

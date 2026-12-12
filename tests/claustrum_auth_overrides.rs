@@ -413,6 +413,7 @@ fn real_claustrum_protocol_drives_all_three_actual_provider_plugins() {
             format!("claustrum:{credential_id}")
         );
         assert_eq!(outputs[0]["account"]["origin"], "claustrum");
+        assert_eq!(outputs[0]["account"]["name"], "work@example.com", "{id}");
         assert_eq!(error(&outputs[0]), None, "{id}: {outputs:?}");
         let requests = observation["requests"].as_array().unwrap();
         assert_eq!(requests.len(), 2, "{id}: {requests:?}");
