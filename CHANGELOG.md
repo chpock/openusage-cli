@@ -5,6 +5,13 @@ For releases before this changelog, see the [GitHub release archive](https://git
 
 ## Unreleased
 
+## v0.2.1
+
+### Fixed
+
+- Both Arch Linux AUR packages now depend on `libgcc` instead of `gcc-libs`, which Arch plans to remove.
+  If you use `openusage-cli-git`, rebuild and reinstall it with the updated `PKGBUILD` to update the dependency recorded by pacman.
+
 ## v0.2.0
 
 ### Upgrade notes
