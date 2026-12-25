@@ -1138,7 +1138,7 @@ async fn cancellation_and_queued_close_serialize_context_work_and_reject_late_ca
     assert_eq!(queued_result.outputs[0].plan.as_deref(), Some("2"));
 
     let close_poll = poll_once(&mut queued_close).await;
-    let mut after_close = Box::pin(executor.refresh(plugin, vec![AuthSource::Native]));
+    let mut after_close = std::pin::pin!(executor.refresh(plugin, vec![AuthSource::Native]));
     let late_result = tokio::time::timeout(Duration::from_secs(5), after_close.as_mut())
         .await
         .expect("work submitted behind close is explicitly rejected");
